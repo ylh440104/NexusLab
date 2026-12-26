@@ -11,6 +11,7 @@ extern "C" int nexuslab_linux_hook_start_dynamic(const char* runtimeDir);
 #include <mutex>
 #include <atomic>
 #include <dlfcn.h>
+#include <link.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -482,6 +483,28 @@ struct CaptureSlot {
 CaptureSlot g_captureTable[kMaxCaptureSlots];
 std::atomic<int> g_captureSlots{0};
 
+
+static int FindWrapperModule(struct dl_phdr_info* info, size_t, void* data) {
+    const char** out = static_cast<const char**>(data);
+    if (info->dlpi_name != nullptr && strstr(info->dlpi_name, "wrapper.node") != nullptr) {
+        *out = info->dlpi_name;
+        return 1;
+    }
+    return 0;
+}
+
+static const char* LocateWrapperPath() {
+    static const char* found = nullptr;
+    if (found == nullptr) {
+        dl_iterate_phdr(FindWrapperModule, &found);
+    }
+    return found;
+}
+
+static const char* kCreateNTSym = "_ZN2nt7wrapper15INTSessionShell20CreateNTSessionShellERKNSt2Cr12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE";
+static const char* kCreateGProSym = "_ZN2nt7wrapper17IGProSessionShell22CreateGProSessionShellERKNSt2Cr12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE";
+static const char* kSendPacketSym = "_ZN3MSF6MSFSDK10sendPacketENSt2Cr10unique_ptrINS_10MSFRequestENS1_14default_deleteIS3_EEEE";
+
 napi_ref_t g_exportsRef = nullptr;
 
 struct NamedExport {
@@ -866,6 +889,28 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         LogLine("[bridge] named total=%d", total);
         LogLine("[bridge] NAMEDLIST %s", buf);
         nexuslab_linux_hook_send_reply(req->requestId, 0, buf, static_cast<uint32_t>(off));
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__nat") == 0) {
+        char diag[1024];
+        size_t off = 0;
+        diag[0] = 0;
+        const char* path = LocateWrapperPath();
+        off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "path=%.120s|", path != nullptr ? path : "(null)"));
+        void* handle = nullptr;
+        if (path != nullptr) {
+            handle = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+            off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "handle=%p dlerr=%.60s|", handle, handle != nullptr ? "" : dlerror()));
+        }
+        if (handle != nullptr) {
+            void* s1 = dlsym(handle, kCreateNTSym);
+            void* s2 = dlsym(handle, kCreateGProSym);
+            void* s3 = dlsym(handle, kSendPacketSym);
+            off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "createNT=%p createGPro=%p sendPacket=%p|", s1, s2, s3));
+        }
+        LogLine("[nat] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
         delete req;
         return;
     }
