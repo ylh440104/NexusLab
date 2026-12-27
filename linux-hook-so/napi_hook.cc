@@ -54,6 +54,7 @@ typedef int (*GetValueBoolFn)(napi_env, napi_value, bool*);
 typedef int (*GetPropertyNamesFn)(napi_env, napi_value, napi_value*);
 typedef int (*IsArrayFn)(napi_env, napi_value, bool*);
 typedef int (*GetPropertyFn)(napi_env, napi_value, napi_value, napi_value*);
+typedef int (*NapiUnwrapFn)(napi_env, napi_value, void**);
 typedef int (*GetCbInfoFn)(napi_env, napi_callback_info, size_t*, napi_value*, napi_value*, void**);
 typedef int (*GetValueStringUtf8Fn)(napi_env, napi_value, char*, size_t, size_t*);
 typedef int (*TypeofFn)(napi_env, napi_value, int*);
@@ -135,6 +136,7 @@ struct NapiApi {
     GetReferenceValueFn getReferenceValue = nullptr;
     GetGlobalFnT getGlobal = nullptr;
     CallFunctionFn callFunction = nullptr;
+    NapiUnwrapFn unwrap = nullptr;
     CreateBufferCopyFn createBufferCopy = nullptr;
     GetUndefinedFn getUndefined = nullptr;
     IsArrayFn isArray = nullptr;
@@ -212,6 +214,7 @@ bool LoadNapiApi() {
     NEXUS_BIND(getLastException, "napi_get_and_clear_last_exception")
     NEXUS_BIND(coerceToString, "napi_coerce_to_string")
     NEXUS_BIND(isPromise, "napi_is_promise")
+    NEXUS_BIND(unwrap, "napi_unwrap")
     NEXUS_BIND(openHandleScope, "napi_open_handle_scope")
     NEXUS_BIND(closeHandleScope, "napi_close_handle_scope")
 
@@ -485,10 +488,13 @@ CaptureSlot g_captureTable[kMaxCaptureSlots];
 std::atomic<int> g_captureSlots{0};
 
 
+static uintptr_t g_wrapperBase = 0;
+
 static int FindWrapperModule(struct dl_phdr_info* info, size_t, void* data) {
     const char** out = static_cast<const char**>(data);
     if (info->dlpi_name != nullptr && strstr(info->dlpi_name, "wrapper.node") != nullptr) {
         *out = info->dlpi_name;
+        g_wrapperBase = static_cast<uintptr_t>(info->dlpi_addr);
         return 1;
     }
     return 0;
@@ -966,6 +972,44 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
             }
         }
         LogLine("[nts] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__wrap") == 0) {
+        char diag[1800];
+        size_t off = 0;
+        diag[0] = 0;
+        napi_value sess = nullptr;
+        if (g_sessionRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_sessionRef, &sess) != 0 || sess == nullptr) {
+            const char* m = "no session";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        if (g_api.unwrap == nullptr) {
+            const char* m = "no napi_unwrap";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        LocateWrapperPath();
+        void* native = nullptr;
+        const int urc = g_api.unwrap(env, sess, &native);
+        off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "urc=%d native=%p base=%p|", urc, native, reinterpret_cast<void*>(g_wrapperBase)));
+        if (native != nullptr) {
+            void** vt = *reinterpret_cast<void***>(native);
+            off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "vt=%p|", reinterpret_cast<void*>(vt)));
+            if (vt != nullptr) {
+                for (int i = 0; i < 20; ++i) {
+                    const uintptr_t fnAddr = reinterpret_cast<uintptr_t>(vt[i]);
+                    const uintptr_t rel = fnAddr >= g_wrapperBase ? fnAddr - g_wrapperBase : 0;
+                    off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "v%d=0x%lx ", i, static_cast<unsigned long>(rel)));
+                }
+            }
+        }
+        LogLine("[wrap] %s", diag);
         nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
         delete req;
         return;
