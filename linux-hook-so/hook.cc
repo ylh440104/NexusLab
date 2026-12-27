@@ -386,9 +386,42 @@ bool TakeSendRequest(SendRequest* out, int timeoutMs) {
 
 
 std::atomic<int> g_controlFd{-1};
-
+std::mutex g_replyRouteMutex;
+struct ReplyRoute { uint32_t id; int fd; };
+ReplyRoute g_replyRoutes[64];
+int g_replyRouteCount = 0;
+void RememberReplyRoute(uint32_t id, int fd) {
+    std::lock_guard<std::mutex> lock(g_replyRouteMutex);
+    for (int i = 0; i < g_replyRouteCount; ++i) {
+        if (g_replyRoutes[i].id == id) {
+            g_replyRoutes[i].fd = fd;
+            return;
+        }
+    }
+    if (g_replyRouteCount < 64) {
+        g_replyRoutes[g_replyRouteCount].id = id;
+        g_replyRoutes[g_replyRouteCount].fd = fd;
+        g_replyRouteCount++;
+    } else {
+        const int slot = static_cast<int>(id % 64u);
+        g_replyRoutes[slot].id = id;
+        g_replyRoutes[slot].fd = fd;
+    }
+}
+int FindReplyFd(uint32_t id) {
+    std::lock_guard<std::mutex> lock(g_replyRouteMutex);
+    for (int i = 0; i < g_replyRouteCount; ++i) {
+        if (g_replyRoutes[i].id == id) {
+            return g_replyRoutes[i].fd;
+        }
+    }
+    return -1;
+}
 extern "C" int nexuslab_linux_hook_send_reply(uint32_t requestId, int32_t status, const void* body, uint32_t bodyLen) {
-    const int fd = g_controlFd.load();
+    int fd = FindReplyFd(requestId);
+    if (fd < 0) {
+        fd = g_controlFd.load();
+    }
     if (fd < 0) {
         return 0;
     }
@@ -497,6 +530,7 @@ void ControlSession(int fd) {
             uint32_t flags = 0;
             std::memcpy(&flags, head + 16, 4);
             req.flags = flags;
+            RememberReplyRoute(requestId, fd);
             std::fputs("[hook] send request", stderr);
             std::fputc(32, stderr);
             std::fwrite(req.cmd.data(), 1, req.cmd.size(), stderr);
