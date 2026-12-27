@@ -174,7 +174,6 @@ static void PatchSnowlumaDlsymGOT() {
             const uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~static_cast<uintptr_t>(0xfff);
             mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ | PROT_WRITE);
             *slot = reinterpret_cast<void*>(&HookedDlsym);
-            mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ);
             DlsymLogWrite("PATCH-got-ok");
             return;
         }
