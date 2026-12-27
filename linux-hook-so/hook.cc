@@ -3,6 +3,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <elf.h>
 #include <string>
 #include <vector>
 #include <deque>
@@ -103,7 +106,8 @@ static void DlsymLogWrite(const char* name) {
     ::close(fd);
 }
 
-extern "C" void* dlsym(void* handle, const char* name) {
+static void* HookedDlsym(void* handle, const char* name) {
+    DlsymLogWrite(name);
     if (g_realDlsymImpl == nullptr) {
         void* p = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
         if (p == nullptr) {
@@ -111,13 +115,75 @@ extern "C" void* dlsym(void* handle, const char* name) {
         }
         g_realDlsymImpl = reinterpret_cast<DlsymFn>(p);
     }
-    if (name != nullptr) {
-        DlsymLogWrite(name);
+    if (g_realDlsymImpl == nullptr) {
+        return nullptr;
     }
-    if (g_realDlsymImpl != nullptr) {
-        return g_realDlsymImpl(handle, name);
+    return g_realDlsymImpl(handle, name);
+}
+
+struct SnowGoth {
+    uintptr_t base;
+    Elf64_Dyn* dynamic;
+};
+
+static int FindSnowluma(struct dl_phdr_info* info, size_t, void* data) {
+    SnowGoth* out = static_cast<SnowGoth*>(data);
+    if (info->dlpi_name != nullptr && strstr(info->dlpi_name, "snowluma") != nullptr) {
+        out->base = static_cast<uintptr_t>(info->dlpi_addr);
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            const Elf64_Phdr& ph = info->dlpi_phdr[i];
+            if (ph.p_type == PT_DYNAMIC) {
+                out->dynamic = reinterpret_cast<Elf64_Dyn*>(out->base + ph.p_vaddr);
+                return 1;
+            }
+        }
     }
-    return nullptr;
+    return 0;
+}
+
+static void PatchSnowlumaDlsymGOT() {
+    SnowGoth g{0, nullptr};
+    dl_iterate_phdr(FindSnowluma, &g);
+    if (g.dynamic == nullptr) {
+        DlsymLogWrite("PATCH-no-snowluma");
+        return;
+    }
+    uintptr_t symtab = 0, strtab = 0, jmprel = 0, pltrelsz = 0;
+    for (Elf64_Dyn* d = g.dynamic; d->d_tag != DT_NULL; ++d) {
+        if (d->d_tag == DT_SYMTAB) symtab = static_cast<uintptr_t>(d->d_un.d_ptr);
+        else if (d->d_tag == DT_STRTAB) strtab = static_cast<uintptr_t>(d->d_un.d_ptr);
+        else if (d->d_tag == DT_JMPREL) jmprel = static_cast<uintptr_t>(d->d_un.d_ptr);
+        else if (d->d_tag == DT_PLTRELSZ) pltrelsz = static_cast<uintptr_t>(d->d_un.d_val);
+    }
+    if (symtab < g.base) symtab += g.base;
+    if (strtab < g.base) strtab += g.base;
+    if (jmprel < g.base) jmprel += g.base;
+    if (symtab == 0 || strtab == 0 || jmprel == 0 || pltrelsz == 0) {
+        DlsymLogWrite("PATCH-no-tables");
+        return;
+    }
+    const size_t count = pltrelsz / sizeof(Elf64_Rela);
+    const Elf64_Rela* rel = reinterpret_cast<const Elf64_Rela*>(jmprel);
+    const Elf64_Sym* syms = reinterpret_cast<const Elf64_Sym*>(symtab);
+    const char* strs = reinterpret_cast<const char*>(strtab);
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t symIdx = static_cast<uint32_t>(rel[i].r_info >> 32);
+        const char* nm = strs + syms[symIdx].st_name;
+        if (strcmp(nm, "dlsym") == 0) {
+            void** slot = reinterpret_cast<void**>(g.base + rel[i].r_offset);
+            const uintptr_t page = reinterpret_cast<uintptr_t>(slot) & ~static_cast<uintptr_t>(0xfff);
+            mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ | PROT_WRITE);
+            *slot = reinterpret_cast<void*>(&HookedDlsym);
+            mprotect(reinterpret_cast<void*>(page), 0x1000, PROT_READ);
+            DlsymLogWrite("PATCH-got-ok");
+            return;
+        }
+    }
+    DlsymLogWrite("PATCH-no-dlsym-slot");
+}
+
+__attribute__((constructor)) static void NexusLabPatchDlsym() {
+    PatchSnowlumaDlsymGOT();
 }
 
 __attribute__((constructor)) static void NexusLabIgnoreSigpipe() {
