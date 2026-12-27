@@ -927,6 +927,157 @@ static const char* LocateWrapperPath() {
     return found;
 }
 
+struct WrapperSeg { uintptr_t start; size_t size; bool executable; };
+static WrapperSeg g_wrapSegs[8];
+static int g_wrapSegCount = 0;
+static int CollectWrapperSegsCb(struct dl_phdr_info* info, size_t, void*) {
+    if (info->dlpi_name != nullptr && strstr(info->dlpi_name, "wrapper.node") != nullptr) {
+        g_wrapperBase = static_cast<uintptr_t>(info->dlpi_addr);
+        g_wrapSegCount = 0;
+        for (int i = 0; i < info->dlpi_phnum && g_wrapSegCount < 8; ++i) {
+            const Elf64_Phdr& ph = info->dlpi_phdr[i];
+            if (ph.p_type != PT_LOAD) continue;
+            if ((ph.p_flags & PF_R) == 0) continue;
+            WrapperSeg& s = g_wrapSegs[g_wrapSegCount];
+            s.start = static_cast<uintptr_t>(info->dlpi_addr) + static_cast<uintptr_t>(ph.p_vaddr);
+            s.size = static_cast<size_t>(ph.p_memsz);
+            s.executable = (ph.p_flags & PF_X) != 0;
+            g_wrapSegCount++;
+        }
+        return 1;
+    }
+    return 0;
+}
+static bool WrapperExecRange(uintptr_t addr, size_t len) {
+    for (int i = 0; i < g_wrapSegCount; ++i) {
+        const WrapperSeg& s = g_wrapSegs[i];
+        if (!s.executable) continue;
+        if (addr >= s.start && addr + len <= s.start + s.size) return true;
+    }
+    return false;
+}
+static uintptr_t FindWrapperString(const char* needle) {
+    const size_t n = strlen(needle);
+    for (int i = 0; i < g_wrapSegCount; ++i) {
+        const WrapperSeg& s = g_wrapSegs[i];
+        if (s.executable || s.size <= n) continue;
+        const unsigned char* p = reinterpret_cast<const unsigned char*>(s.start);
+        for (size_t j = 0; j + n < s.size; ++j) {
+            if (p[j] == static_cast<unsigned char>(needle[0]) && memcmp(p + j, needle, n) == 0) {
+                return s.start + j;
+            }
+        }
+    }
+    return 0;
+}
+static bool CodeCallsTarget(uintptr_t func, uintptr_t callee, size_t scanLen) {
+    const unsigned char* c = reinterpret_cast<const unsigned char*>(func);
+    for (size_t i = 0; i + 5 <= scanLen; ++i) {
+        if (c[i] == 0xE8) {
+            int32_t d = 0;
+            memcpy(&d, c + i + 1, 4);
+            if (static_cast<uintptr_t>(static_cast<int64_t>(func + i + 5) + d) == callee) return true;
+        }
+    }
+    return false;
+}
+static void BuildCrStringFromBytes(void* out, const unsigned char* data, size_t len) {
+    unsigned char* s = static_cast<unsigned char*>(out);
+    if (len < 23) {
+        memset(s, 0, 24);
+        s[0] = static_cast<unsigned char>(len << 1);
+        if (len > 0 && data != nullptr) memcpy(s + 1, data, len);
+        return;
+    }
+    const size_t cap = (len + 16) & ~static_cast<size_t>(15);
+    unsigned char* p = static_cast<unsigned char*>(malloc(cap));
+    if (p == nullptr) {
+        memset(s, 0, 24);
+        return;
+    }
+    memcpy(p, data, len);
+    p[len] = 0;
+    *reinterpret_cast<size_t*>(s + 0) = cap | 1;
+    *reinterpret_cast<size_t*>(s + 8) = len;
+    *reinterpret_cast<void**>(s + 16) = p;
+}
+typedef void* (*ValueToStdStringFn)(void* out, napi_env env, napi_value value);
+static ValueToStdStringFn g_origValueToStdString = nullptr;
+static std::atomic<int> g_convHits{0};
+static void* HookedValueToStdString(void* out, napi_env env, napi_value value) {
+    if (g_origValueToStdString == nullptr) return out;
+    if (out != nullptr && g_api.isBuffer != nullptr && g_api.getBufferInfo != nullptr) {
+        bool isBuf = false;
+        if (g_api.isBuffer(env, value, &isBuf) == 0 && isBuf) {
+            void* d = nullptr;
+            size_t n = 0;
+            if (g_api.getBufferInfo(env, value, &d, &n) == 0 && (d != nullptr || n == 0)) {
+                BuildCrStringFromBytes(out, static_cast<const unsigned char*>(d), n);
+                if (g_convHits.fetch_add(1) < 8) {
+                    LogLine("[conv] buffer->raw string len=%zu", n);
+                }
+                return out;
+            }
+        }
+    }
+    return g_origValueToStdString(out, env, value);
+}
+static void TryInstallBufferConversionHook() {
+    if (g_origValueToStdString != nullptr || g_api.coerceToString == nullptr) return;
+    g_wrapSegCount = 0;
+    dl_iterate_phdr(CollectWrapperSegsCb, nullptr);
+    if (g_wrapSegCount == 0) {
+        LogLine("[conv] wrapper segments not found");
+        return;
+    }
+    const uintptr_t strAddr = FindWrapperString("sendSsoCmdReqByContend");
+    if (strAddr == 0) {
+        LogLine("[conv] sendSsoCmdReqByContend string not found");
+        return;
+    }
+    LogLine("[conv] string at %p (base %p segs=%d)", reinterpret_cast<void*>(strAddr),
+            reinterpret_cast<void*>(g_wrapperBase), g_wrapSegCount);
+    const uintptr_t coerceAddr = reinterpret_cast<uintptr_t>(g_api.coerceToString);
+    uintptr_t found = 0;
+    for (int si = 0; si < g_wrapSegCount && found == 0; ++si) {
+        const WrapperSeg& s = g_wrapSegs[si];
+        if (!s.executable) continue;
+        const unsigned char* c = reinterpret_cast<const unsigned char*>(s.start);
+        for (size_t i = 0; i + 7 <= s.size && found == 0; ++i) {
+            if (c[i] != 0x48 && c[i] != 0x4c) continue;
+            if (c[i + 1] != 0x8d && c[i + 1] != 0x8b) continue;
+            if ((c[i + 2] & 0xC7) != 0x05) continue;
+            int32_t d = 0;
+            memcpy(&d, c + i + 3, 4);
+            const uintptr_t refSite = s.start + i;
+            if (static_cast<uintptr_t>(static_cast<int64_t>(refSite + 7) + d) != strAddr) continue;
+            const size_t back = i > 0x400 ? i - 0x400 : 0;
+            const size_t fwd = (i + 0x400 < s.size) ? i + 0x400 : s.size - 5;
+            for (size_t k = back; k + 5 <= fwd && found == 0; ++k) {
+                if (c[k] != 0xE8) continue;
+                int32_t cd = 0;
+                memcpy(&cd, c + k + 1, 4);
+                const uintptr_t tgt = static_cast<uintptr_t>(static_cast<int64_t>(s.start + k + 5) + cd);
+                if (!WrapperExecRange(tgt, 0x500)) continue;
+                if (CodeCallsTarget(tgt, coerceAddr, 0x400)) {
+                    found = tgt;
+                    break;
+                }
+            }
+        }
+    }
+    if (found == 0) {
+        LogLine("[conv] converter not located");
+        return;
+    }
+    void* trampoline = nullptr;
+    if (nexuslab_inline::Install(reinterpret_cast<void*>(found), reinterpret_cast<void*>(&HookedValueToStdString), &trampoline)) {
+        g_origValueToStdString = reinterpret_cast<ValueToStdStringFn>(trampoline);
+        LogLine("[conv] hooked value->stdstring converter at %p", reinterpret_cast<void*>(found));
+    } else {
+        LogLine("[conv] inline hook on converter failed");
+    }
+}
 static const char* kCreateNTSym = "_ZN2nt7wrapper15INTSessionShell20CreateNTSessionShellERKNSt2Cr12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE";
 static const char* kCreateGProSym = "_ZN2nt7wrapper17IGProSessionShell22CreateGProSessionShellERKNSt2Cr12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE";
 static const char* kSendPacketSym = "_ZN3MSF6MSFSDK10sendPacketENSt2Cr10unique_ptrINS_10MSFRequestENS1_14default_deleteIS3_EEEE";
@@ -3095,6 +3246,7 @@ void InstallNapiHooksLocked() {
             LogLine("[napi-hook] inline hook on napi_create_string_utf8 FAILED");
         }
     }
+    TryInstallBufferConversionHook();
 }
 void ShutdownNapiHooks() {
     nexuslab_inline::RemoveAll();
