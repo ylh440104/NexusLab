@@ -930,12 +930,18 @@ static const char* LocateWrapperPath() {
 struct WrapperSeg { uintptr_t start; size_t size; bool executable; };
 static WrapperSeg g_wrapSegs[8];
 static int g_wrapSegCount = 0;
+static uintptr_t g_wrapperDynAddr = 0;
 static int CollectWrapperSegsCb(struct dl_phdr_info* info, size_t, void*) {
     if (info->dlpi_name != nullptr && strstr(info->dlpi_name, "wrapper.node") != nullptr) {
         g_wrapperBase = static_cast<uintptr_t>(info->dlpi_addr);
         g_wrapSegCount = 0;
+        g_wrapperDynAddr = 0;
         for (int i = 0; i < info->dlpi_phnum && g_wrapSegCount < 8; ++i) {
             const Elf64_Phdr& ph = info->dlpi_phdr[i];
+            if (ph.p_type == PT_DYNAMIC) {
+                g_wrapperDynAddr = static_cast<uintptr_t>(info->dlpi_addr) + static_cast<uintptr_t>(ph.p_vaddr);
+                continue;
+            }
             if (ph.p_type != PT_LOAD) continue;
             if ((ph.p_flags & PF_R) == 0) continue;
             WrapperSeg& s = g_wrapSegs[g_wrapSegCount];
@@ -948,10 +954,65 @@ static int CollectWrapperSegsCb(struct dl_phdr_info* info, size_t, void*) {
     }
     return 0;
 }
+static bool WrapperExecRange(uintptr_t addr, size_t len);
+static uintptr_t FindGotSlotForSymbol(const char* wantName) {
+    if (g_wrapperDynAddr == 0) return 0;
+    const Elf64_Dyn* dyn = reinterpret_cast<const Elf64_Dyn*>(g_wrapperDynAddr);
+    uintptr_t jmprel = 0;
+    size_t pltrelsz = 0;
+    uintptr_t symtab = 0;
+    uintptr_t strtab = 0;
+    size_t syment = sizeof(Elf64_Sym);
+    for (int i = 0; i < 96; ++i) {
+        if (dyn[i].d_tag == DT_NULL) break;
+        if (dyn[i].d_tag == DT_JMPREL) jmprel = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+        else if (dyn[i].d_tag == DT_PLTRELSZ) pltrelsz = static_cast<size_t>(dyn[i].d_un.d_val);
+        else if (dyn[i].d_tag == DT_SYMTAB) symtab = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+        else if (dyn[i].d_tag == DT_STRTAB) strtab = static_cast<uintptr_t>(dyn[i].d_un.d_ptr);
+        else if (dyn[i].d_tag == DT_SYMENT) syment = static_cast<size_t>(dyn[i].d_un.d_val);
+    }
+    if (jmprel == 0 || symtab == 0 || strtab == 0 || syment == 0) return 0;
+    for (size_t off = 0; off + sizeof(Elf64_Rela) <= pltrelsz; off += sizeof(Elf64_Rela)) {
+        const Elf64_Rela* r = reinterpret_cast<const Elf64_Rela*>(jmprel + off);
+        if ((r->r_info & 0xffffffffu) != 7) continue;
+        const Elf64_Sym* s = reinterpret_cast<const Elf64_Sym*>(symtab + (r->r_info >> 32) * syment);
+        const char* name = reinterpret_cast<const char*>(strtab + s->st_name);
+        if (strcmp(name, wantName) == 0) {
+            return static_cast<uintptr_t>(g_wrapperBase + r->r_offset);
+        }
+    }
+    return 0;
+}
+static uintptr_t g_coerceGotSlot = 0;
+static bool CallTargetIsSymbol(uintptr_t tgt, uintptr_t realAddr) {
+    if (tgt == realAddr) return true;
+    if (!WrapperExecRange(tgt, 8)) return false;
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(tgt);
+    uintptr_t base = tgt;
+    if (p[0] == 0xF3 && p[1] == 0x0F && p[2] == 0x1E && p[3] == 0xFA) {
+        base = tgt + 4;
+        p += 4;
+    }
+    if (p[0] == 0xFF && p[1] == 0x25) {
+        int32_t d = 0;
+        memcpy(&d, p + 2, 4);
+        const uintptr_t slot = base + 6 + static_cast<uintptr_t>(static_cast<int64_t>(d));
+        if (g_coerceGotSlot != 0 && slot == g_coerceGotSlot) return true;
+    }
+    return false;
+}
 static bool WrapperExecRange(uintptr_t addr, size_t len) {
     for (int i = 0; i < g_wrapSegCount; ++i) {
         const WrapperSeg& s = g_wrapSegs[i];
         if (!s.executable) continue;
+        if (addr >= s.start && addr + len <= s.start + s.size) return true;
+    }
+    return false;
+}
+static bool WrapperReadableRange(uintptr_t addr, size_t len) {
+    for (int i = 0; i < g_wrapSegCount; ++i) {
+        const WrapperSeg& s = g_wrapSegs[i];
+        if (s.executable) continue;
         if (addr >= s.start && addr + len <= s.start + s.size) return true;
     }
     return false;
@@ -976,7 +1037,8 @@ static bool CodeCallsTarget(uintptr_t func, uintptr_t callee, size_t scanLen) {
         if (c[i] == 0xE8) {
             int32_t d = 0;
             memcpy(&d, c + i + 1, 4);
-            if (static_cast<uintptr_t>(static_cast<int64_t>(func + i + 5) + d) == callee) return true;
+            const uintptr_t tgt = static_cast<uintptr_t>(static_cast<int64_t>(func + i + 5) + d);
+            if (CallTargetIsSymbol(tgt, callee)) return true;
         }
     }
     return false;
@@ -1030,14 +1092,12 @@ static void TryInstallBufferConversionHook() {
         LogLine("[conv] wrapper segments not found");
         return;
     }
-    const uintptr_t strAddr = FindWrapperString("sendSsoCmdReqByContend");
-    if (strAddr == 0) {
-        LogLine("[conv] sendSsoCmdReqByContend string not found");
-        return;
-    }
-    LogLine("[conv] string at %p (base %p segs=%d)", reinterpret_cast<void*>(strAddr),
-            reinterpret_cast<void*>(g_wrapperBase), g_wrapSegCount);
     const uintptr_t coerceAddr = reinterpret_cast<uintptr_t>(g_api.coerceToString);
+    static const char kNeedle[] = "sendSsoCmdReqByContend";
+    const size_t needleLen = sizeof(kNeedle) - 1;
+    LogLine("[conv] base=%p segs=%d", reinterpret_cast<void*>(g_wrapperBase), g_wrapSegCount);
+    g_coerceGotSlot = FindGotSlotForSymbol("napi_coerce_to_string");
+    LogLine("[conv] coerce got slot=%p", reinterpret_cast<void*>(g_coerceGotSlot));
     uintptr_t found = 0;
     for (int si = 0; si < g_wrapSegCount && found == 0; ++si) {
         const WrapperSeg& s = g_wrapSegs[si];
@@ -1050,7 +1110,10 @@ static void TryInstallBufferConversionHook() {
             int32_t d = 0;
             memcpy(&d, c + i + 3, 4);
             const uintptr_t refSite = s.start + i;
-            if (static_cast<uintptr_t>(static_cast<int64_t>(refSite + 7) + d) != strAddr) continue;
+            const uintptr_t strAddr = static_cast<uintptr_t>(static_cast<int64_t>(refSite + 7) + d);
+            if (!WrapperReadableRange(strAddr, needleLen)) continue;
+            if (memcmp(reinterpret_cast<const void*>(strAddr), kNeedle, needleLen) != 0) continue;
+            LogLine("[conv] ref at %p -> string %p", reinterpret_cast<void*>(refSite), reinterpret_cast<void*>(strAddr));
             const size_t back = i > 0x400 ? i - 0x400 : 0;
             const size_t fwd = (i + 0x400 < s.size) ? i + 0x400 : s.size - 5;
             for (size_t k = back; k + 5 <= fwd && found == 0; ++k) {
