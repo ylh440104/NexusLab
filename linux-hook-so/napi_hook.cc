@@ -1064,7 +1064,7 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         if (rc == 0 && out != nullptr && g_api.typeOf != nullptr) {
             g_api.typeOf(env, out, &ot);
         }
-        if (rc == 0 && out != nullptr && ot == 5 && g_api.createReference != nullptr) {
+        if (rc == 0 && out != nullptr && ot == 6 && g_api.createReference != nullptr) {
             napi_ref_t fresh = nullptr;
             if (g_api.createReference(env, out, 1, &fresh) == 0 && fresh != nullptr) {
                 g_msgRef = fresh;
