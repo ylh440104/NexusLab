@@ -1370,16 +1370,7 @@ napi_value ProxyDispatchBySlot(int slotIndex, napi_env env, napi_callback_info i
             if (g_api.createReference(env, out, 1, &fresh) == 0 && fresh != nullptr) {
                 g_sessionRef = fresh;
                 LogLine("[proxy] session captured from %s", slot.name);
-                napi_value sendFn = nullptr;
-                if (g_api.getNamedProperty != nullptr && g_api.getNamedProperty(env, out, "sendSSORequest", &sendFn) == 0 && sendFn != nullptr) {
-                    napi_value proxyFn = nullptr;
-                    if (g_api.createFunction(env, "sendSSORequestProxy", NAPI_AUTO_LENGTH, &SessionSendProxy, reinterpret_cast<void*>(sendFn), &proxyFn) == 0 && proxyFn != nullptr) {
-                        const int setRc = g_api.setNamedProperty(env, out, "sendSSORequest", proxyFn);
-                        LogLine("[proxy] sendSSORequest wrapped rc=%d", setRc);
-                    }
-                } else {
-                    LogLine("[proxy] sendSSORequest not found on session");
-                }
+                LogLine("[proxy] session captured; sso pair path will be used");
             }
         }
     }
