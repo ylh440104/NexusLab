@@ -425,6 +425,75 @@ void ReplyObjectDeep(napi_env env, uint32_t requestId, napi_value root) {
     nexuslab_linux_hook_send_reply(requestId, 0, buf, static_cast<uint32_t>(off));
 }
 
+void ReplyJsKeyDump(napi_env env, uint32_t requestId, napi_value target) {
+    static char buf[8192];
+    size_t off = 0;
+    buf[0] = 0;
+    napi_value global = nullptr;
+    if (target == nullptr || g_api.getGlobal == nullptr || g_api.getGlobal(env, &global) != 0 || global == nullptr) {
+        const char* m = "no global";
+        nexuslab_linux_hook_send_reply(requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+        return;
+    }
+    napi_value objectCtor = nullptr;
+    napi_value ownFn = nullptr;
+    napi_value protoFn = nullptr;
+    if (g_api.getNamedProperty(env, global, "Object", &objectCtor) != 0 || objectCtor == nullptr ||
+        g_api.getNamedProperty(env, objectCtor, "getOwnPropertyNames", &ownFn) != 0 || ownFn == nullptr ||
+        g_api.getNamedProperty(env, objectCtor, "getPrototypeOf", &protoFn) != 0 || protoFn == nullptr) {
+        const char* m = "no Object helpers";
+        nexuslab_linux_hook_send_reply(requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+        return;
+    }
+    napi_value cur = target;
+    for (int depth = 0; depth < 5 && cur != nullptr; ++depth) {
+        napi_value argv[1];
+        argv[0] = cur;
+        napi_value names = nullptr;
+        if (g_api.callFunction(env, objectCtor, ownFn, 1, argv, &names) != 0 || names == nullptr) {
+            off += static_cast<size_t>(snprintf(buf + off, sizeof(buf) - off, "L%d(callfail)", depth));
+            break;
+        }
+        uint32_t len = 0;
+        g_api.getArrayLength(env, names, &len);
+        off += static_cast<size_t>(snprintf(buf + off, sizeof(buf) - off, "L%d(%u){", depth, len));
+        for (uint32_t i = 0; i < len && off + 140 < sizeof(buf); ++i) {
+            napi_value item = nullptr;
+            napi_value val = nullptr;
+            char nm[80];
+            nm[0] = 0;
+            size_t n = 0;
+            g_api.getElement(env, names, i, &item);
+            if (item == nullptr) {
+                continue;
+            }
+            g_api.getValueStringUtf8(env, item, nm, sizeof(nm) - 1, &n);
+            int32_t vt = -1;
+            if (g_api.getProperty != nullptr && g_api.getProperty(env, cur, item, &val) == 0 && val != nullptr && g_api.typeOf != nullptr) {
+                g_api.typeOf(env, val, &vt);
+            }
+            off += static_cast<size_t>(snprintf(buf + off, sizeof(buf) - off, "%s=t%d;", nm, vt));
+        }
+        off += static_cast<size_t>(snprintf(buf + off, sizeof(buf) - off, "}"));
+        napi_value protoArgv[1];
+        protoArgv[0] = cur;
+        napi_value proto = nullptr;
+        if (g_api.callFunction(env, objectCtor, protoFn, 1, protoArgv, &proto) != 0 || proto == nullptr) {
+            break;
+        }
+        int32_t pt = -1;
+        if (g_api.typeOf != nullptr) {
+            g_api.typeOf(env, proto, &pt);
+        }
+        if (pt != 6) {
+            break;
+        }
+        cur = proto;
+    }
+    LogLine("[bridge] js keys reqId=%u body=%.3000s", requestId, buf);
+    nexuslab_linux_hook_send_reply(requestId, 0, buf, static_cast<uint32_t>(off));
+}
+
 void ReplyWithException(napi_env env, uint32_t requestId) {
     char text[1024];
     text[0] = 0;
@@ -1186,6 +1255,32 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
             return;
         }
         ReplyObjectDeep(env, req->requestId, gm);
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__jskeysgm") == 0) {
+        napi_value gm = nullptr;
+        if (g_msgRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_msgRef, &gm) != 0 || gm == nullptr) {
+            const char* m = "no msgService";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        ReplyJsKeyDump(env, req->requestId, gm);
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__jskeyssess") == 0) {
+        napi_value sess = nullptr;
+        if (g_sessionRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_sessionRef, &sess) != 0 || sess == nullptr) {
+            const char* m = "no session";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        ReplyJsKeyDump(env, req->requestId, sess);
         delete req;
         return;
     }
