@@ -229,7 +229,28 @@ bool LoadNapiApi() {
 
 
 
+void LogLine(const char* format, ...);
 CreateFunctionFn g_origCreateFunction = nullptr;
+CreateStringUtf8Fn g_origCreateStringUtf8 = nullptr;
+char g_bigString[400000];
+std::atomic<size_t> g_bigStringLen{0};
+int HookedCreateStringUtf8(napi_env env, const char* str, size_t length, napi_value* result) {
+    if (g_origCreateStringUtf8 == nullptr) {
+        return 1;
+    }
+    if (str != nullptr && length >= 4096 && length <= sizeof(g_bigString)) {
+        memcpy(g_bigString, str, length);
+        g_bigStringLen.store(length);
+        char hex[80];
+        size_t ho = 0;
+        hex[0] = 0;
+        for (size_t i = 0; i < length && i < 24; ++i) {
+            ho += static_cast<size_t>(snprintf(hex + ho, sizeof(hex) - ho, "%02x", static_cast<unsigned char>(str[i])));
+        }
+        LogLine("[bigstr] len=%zu hex=%.48s", length, hex);
+    }
+    return g_origCreateStringUtf8(env, str, length, result);
+}
 std::atomic<int> g_hookedCount{0};
 std::mutex g_nameMutex;
 
@@ -788,6 +809,18 @@ napi_value PromiseThenHandler(napi_env env, napi_callback_info info) {
                     int32_t st = -1;
                     g_api.typeOf(env, rspVal, &st);
                     if (st == 4 && g_api.getValueStringLatin1 != nullptr) {
+                        const size_t bigLen = g_bigStringLen.load();
+                        if (bigLen >= 4096) {
+                            g_bigStringLen.store(0);
+                            LogLine("[bridge] sso raw capture len=%zu head=%02x%02x%02x%02x",
+                                    bigLen,
+                                    static_cast<unsigned char>(g_bigString[0]),
+                                    static_cast<unsigned char>(g_bigString[1]),
+                                    static_cast<unsigned char>(g_bigString[2]),
+                                    static_cast<unsigned char>(g_bigString[3]));
+                            nexuslab_linux_hook_send_reply(requestId, resultCode, g_bigString, static_cast<uint32_t>(bigLen));
+                            return nullptr;
+                        }
                         size_t need = 0;
                         g_api.getValueStringLatin1(env, rspVal, nullptr, 0, &need);
                         std::vector<char> bytes(need + 1);
@@ -3037,8 +3070,18 @@ void InstallNapiHooksLocked() {
             LogLine("[napi-hook] napi_set_named_property hooked; trampoline=%p", snpTrampoline);
         }
     }
+    if (g_api.createStringUtf8 != nullptr && g_origCreateStringUtf8 == nullptr) {
+        void* strTrampoline = nullptr;
+        if (nexuslab_inline::Install(reinterpret_cast<void*>(g_api.createStringUtf8),
+                                     reinterpret_cast<void*>(&HookedCreateStringUtf8),
+                                     &strTrampoline)) {
+            g_origCreateStringUtf8 = reinterpret_cast<CreateStringUtf8Fn>(strTrampoline);
+            LogLine("[napi-hook] napi_create_string_utf8 hooked; trampoline=%p", strTrampoline);
+        } else {
+            LogLine("[napi-hook] inline hook on napi_create_string_utf8 FAILED");
+        }
+    }
 }
-
 void ShutdownNapiHooks() {
     nexuslab_inline::RemoveAll();
 }
