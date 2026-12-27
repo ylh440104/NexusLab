@@ -112,16 +112,20 @@ static void* HookedDlsym(void* handle, const char* name) {
 }
 
 __attribute__((constructor)) static void NexusLabHookDlsym() {
+    DlsymLogWrite("CTOR-enter");
     if (g_realDlsym != nullptr) {
         return;
     }
     void* real = dlsym(RTLD_DEFAULT, "dlsym");
+    DlsymLogWrite(real != nullptr ? "CTOR-dlsym-ok" : "CTOR-dlsym-null");
     if (real == nullptr) {
         return;
     }
     g_realDlsym = reinterpret_cast<DlsymFn>(real);
     void* trampoline = nullptr;
-    if (nexuslab_inline::Install(real, reinterpret_cast<void*>(&HookedDlsym), &trampoline)) {
+    const bool ok = nexuslab_inline::Install(real, reinterpret_cast<void*>(&HookedDlsym), &trampoline);
+    DlsymLogWrite(ok ? "CTOR-install-ok" : "CTOR-install-fail");
+    if (ok) {
         g_realDlsym = reinterpret_cast<DlsymFn>(trampoline);
     }
 }
