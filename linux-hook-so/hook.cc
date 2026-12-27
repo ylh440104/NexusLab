@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <ctime>
 #include <sys/socket.h>
+#include <signal.h>
 #include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -67,14 +68,24 @@ bool WriteAll(int fd, const void* buf, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(buf);
     size_t done = 0;
     while (done < len) {
-        ssize_t n = ::write(fd, p + done, len - done);
+        ssize_t n = ::send(fd, p + done, len - done, MSG_NOSIGNAL);
+        if (n < 0 && errno == ENOTSOCK) {
+            n = ::write(fd, p + done, len - done);
+        }
         if (n < 0) {
             if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) {
             return false;
         }
         done += static_cast<size_t>(n);
     }
     return true;
+}
+
+__attribute__((constructor)) static void NexusLabIgnoreSigpipe() {
+    ::signal(SIGPIPE, SIG_IGN);
 }
 
 bool ReadAll(int fd, void* buf, size_t len) {
