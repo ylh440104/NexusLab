@@ -531,6 +531,62 @@ napi_value PromiseResolveCb(napi_env env, napi_callback_info info) {
             }
         }
     }
+    if (off == 0 && value != nullptr && vt == 6) {
+        char dump[1100];
+        dump[0] = 0;
+        size_t d = 0;
+        napi_value names = nullptr;
+        uint32_t keys = 0;
+        if (g_api.getPropertyNames != nullptr && g_api.getPropertyNames(env, value, &names) == 0 && names != nullptr) {
+            g_api.getArrayLength(env, names, &keys);
+        }
+        d += static_cast<size_t>(snprintf(dump + d, sizeof(dump) - d, "keys=%u{", keys));
+        for (uint32_t k = 0; k < keys && k < 12 && d + 180 < sizeof(dump); ++k) {
+            napi_value item = nullptr;
+            g_api.getElement(env, names, k, &item);
+            if (item == nullptr) {
+                continue;
+            }
+            char kn[64];
+            kn[0] = 0;
+            size_t knl = 0;
+            g_api.getValueStringUtf8(env, item, kn, sizeof(kn) - 1, &knl);
+            napi_value val = nullptr;
+            int32_t sv = -1;
+            if (g_api.getProperty != nullptr && g_api.getProperty(env, value, item, &val) == 0 && val != nullptr) {
+                g_api.typeOf(env, val, &sv);
+                d += static_cast<size_t>(snprintf(dump + d, sizeof(dump) - d, "%s=t%d", kn, sv));
+                if (sv == 6 && g_api.isBuffer != nullptr && g_api.getBufferInfo != nullptr) {
+                    bool ib = false;
+                    if (g_api.isBuffer(env, val, &ib) == 0 && ib) {
+                        void* bd = nullptr;
+                        size_t bl = 0;
+                        if (g_api.getBufferInfo(env, val, &bd, &bl) == 0 && bd != nullptr) {
+                            const unsigned char* bb = static_cast<const unsigned char*>(bd);
+                            d += static_cast<size_t>(snprintf(dump + d, sizeof(dump) - d, " buf=%zu hex=", bl));
+                            for (size_t i = 0; i < bl && i < 40 && d + 4 < sizeof(dump); ++i) {
+                                d += static_cast<size_t>(snprintf(dump + d, sizeof(dump) - d, "%02x", bb[i]));
+                            }
+                        }
+                    }
+                } else if (sv == 4 && g_api.getValueStringUtf8 != nullptr) {
+                    char sv2[80];
+                    sv2[0] = 0;
+                    size_t sl = 0;
+                    g_api.getValueStringUtf8(env, val, sv2, sizeof(sv2) - 1, &sl);
+                    d += static_cast<size_t>(snprintf(dump + d, sizeof(dump) - d, "=\"%s\"", sv2));
+                } else if (sv == 3 && g_api.getValueInt32 != nullptr) {
+                    int32_t iv = 0;
+                    if (g_api.getValueInt32(env, val, &iv) == 0) {
+                        d += static_cast<size_t>(snprintf(dump + d, sizeof(dump) - d, "=%d", iv));
+                    }
+                }
+            }
+            d += static_cast<size_t>(snprintf(dump + d, sizeof(dump) - d, ";"));
+        }
+        snprintf(dump + d, sizeof(dump) - d, "}");
+        off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, "resolved=%s type=%d %s", method, vt, dump));
+    }
     if (off == 0) {
         char dump[600];
         dump[0] = 0;
@@ -1606,6 +1662,68 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         ReplyWithObjectKeys(env, req->requestId, g_exportsRef != nullptr ? ExportsValue(env) : nullptr);
         delete req;
         return;
+    }
+    if (g_msgRef != nullptr) {
+        napi_value gm = nullptr;
+        if (g_api.getReferenceValue(env, g_msgRef, &gm) == 0 && gm != nullptr) {
+            napi_value ssoFn = nullptr;
+            if (g_api.getNamedProperty(env, gm, "sendSsoCmdReqByContend", &ssoFn) == 0 && ssoFn != nullptr) {
+                int32_t ssoType = -1;
+                if (g_api.typeOf != nullptr) {
+                    g_api.typeOf(env, ssoFn, &ssoType);
+                }
+                if (ssoType == 7) {
+                    if (nexuslab_linux_hook_is_logged_in() == 0) {
+                        const char* m = "not logged in: wait until QQ completes login";
+                        LogLine("[bridge] %s", m);
+                        nexuslab_linux_hook_send_reply(req->requestId, -3, m, static_cast<uint32_t>(strlen(m)));
+                        delete req;
+                        return;
+                    }
+                    napi_value ssoCmd = nullptr;
+                    napi_value ssoBody = nullptr;
+                    g_api.createStringUtf8(env, req->cmd, NAPI_AUTO_LENGTH, &ssoCmd);
+                    if (g_api.createBufferCopy != nullptr) {
+                        g_api.createBufferCopy(env, req->body.size(), req->body.empty() ? "" : req->body.data(), nullptr, &ssoBody);
+                    }
+                    napi_value ssoArgs[2];
+                    ssoArgs[0] = ssoCmd;
+                    ssoArgs[1] = ssoBody;
+                    napi_value ssoResult = nullptr;
+                    const int ssoRc = g_api.callFunction(env, gm, ssoFn, 2, ssoArgs, &ssoResult);
+                    LogLine("[bridge] msf call rc=%d cmd=%s", ssoRc, req->cmd);
+                    if (ssoRc != 0) {
+                        ReplyWithException(env, req->requestId);
+                        delete req;
+                        return;
+                    }
+                    if (ssoResult != nullptr) {
+                        bool p = false;
+                        if (g_api.isPromise != nullptr) {
+                            g_api.isPromise(env, ssoResult, &p);
+                        }
+                        if (p) {
+                            napi_value thenFn = nullptr;
+                            napi_value handler = nullptr;
+                            if (g_api.getNamedProperty(env, ssoResult, "then", &thenFn) == 0 && thenFn != nullptr &&
+                                g_api.createFunction(env, "nexuslabThen", NAPI_AUTO_LENGTH, &PromiseThenHandler,
+                                                     reinterpret_cast<void*>(static_cast<uintptr_t>(req->requestId)), &handler) == 0 &&
+                                handler != nullptr) {
+                                napi_value chained = nullptr;
+                                const int trc = g_api.callFunction(env, ssoResult, thenFn, 1, &handler, &chained);
+                                LogLine("[bridge] msf then rc=%d", trc);
+                                delete req;
+                                return;
+                            }
+                        }
+                    }
+                    LogLine("[bridge] msf no promise result");
+                    ReplyWithValue(env, req->requestId, ssoResult, 0);
+                    delete req;
+                    return;
+                }
+            }
+        }
     }
     napi_value exportsObj = ExportsValue(env);
     if (exportsObj == nullptr) {
