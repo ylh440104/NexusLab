@@ -377,6 +377,54 @@ void ReplyWithObjectKeys(napi_env env, uint32_t requestId, napi_value obj) {
     nexuslab_linux_hook_send_reply(requestId, 0, buf, static_cast<uint32_t>(off));
 }
 
+void ReplyObjectDeep(napi_env env, uint32_t requestId, napi_value root) {
+    static char buf[8192];
+    size_t off = 0;
+    buf[0] = 0;
+    napi_value cur = root;
+    for (int depth = 0; depth < 6 && cur != nullptr; ++depth) {
+        napi_value names = nullptr;
+        uint32_t len = 0;
+        if (g_api.getPropertyNames == nullptr || g_api.getPropertyNames(env, cur, &names) != 0 || names == nullptr) {
+            break;
+        }
+        g_api.getArrayLength(env, names, &len);
+        off += static_cast<size_t>(snprintf(buf + off, sizeof(buf) - off, "L%d(%u){", depth, len));
+        for (uint32_t i = 0; i < len && off + 140 < sizeof(buf); ++i) {
+            napi_value item = nullptr;
+            napi_value val = nullptr;
+            char nm[80];
+            nm[0] = 0;
+            size_t n = 0;
+            g_api.getElement(env, names, i, &item);
+            if (item == nullptr) {
+                continue;
+            }
+            g_api.getValueStringUtf8(env, item, nm, sizeof(nm) - 1, &n);
+            int32_t vt = -1;
+            if (g_api.getProperty != nullptr && g_api.getProperty(env, cur, item, &val) == 0 && val != nullptr && g_api.typeOf != nullptr) {
+                g_api.typeOf(env, val, &vt);
+            }
+            off += static_cast<size_t>(snprintf(buf + off, sizeof(buf) - off, "%s=t%d;", nm, vt));
+        }
+        off += static_cast<size_t>(snprintf(buf + off, sizeof(buf) - off, "}"));
+        napi_value proto = nullptr;
+        if (g_api.getNamedProperty == nullptr || g_api.getNamedProperty(env, cur, "__proto__", &proto) != 0 || proto == nullptr) {
+            break;
+        }
+        int32_t pt = -1;
+        if (g_api.typeOf != nullptr) {
+            g_api.typeOf(env, proto, &pt);
+        }
+        if (pt != 6) {
+            break;
+        }
+        cur = proto;
+    }
+    LogLine("[bridge] object deep reqId=%u body=%.3000s", requestId, buf);
+    nexuslab_linux_hook_send_reply(requestId, 0, buf, static_cast<uint32_t>(off));
+}
+
 void ReplyWithException(napi_env env, uint32_t requestId) {
     char text[1024];
     text[0] = 0;
@@ -414,7 +462,7 @@ void ReplyWithValue(napi_env env, uint32_t requestId, napi_value value, int32_t 
     if (value != nullptr && g_api.typeOf != nullptr) {
         g_api.typeOf(env, value, &vtype);
     }
-    if (vtype == 5 && value != nullptr && g_api.getPropertyNames != nullptr && g_api.getArrayLength != nullptr) {
+    if (vtype == 6 && value != nullptr && g_api.getPropertyNames != nullptr && g_api.getArrayLength != nullptr) {
         napi_value names = nullptr;
         uint32_t keys = 0;
         if (g_api.getPropertyNames(env, value, &names) == 0 && names != nullptr) {
@@ -542,11 +590,13 @@ struct NamedExport {
     void* fn;
     void* owner;
 };
-NamedExport g_namedExports[512];
+NamedExport g_namedExports[2048];
 std::atomic<int> g_namedCount{0};
 SetNamedPropertyFn g_origSetNamedProperty = nullptr;
 napi_ref_t g_ssoOwnerRef = nullptr;
 napi_ref_t g_ssoFnRef = nullptr;
+napi_ref_t g_sessionRef = nullptr;
+napi_ref_t g_msgRef = nullptr;
 struct SsoPair { napi_ref_t ownerRef; napi_ref_t fnRef; };
 SsoPair g_ssoPairs[8] = {};
 std::atomic<int> g_ssoPairCount{0};
@@ -657,52 +707,74 @@ napi_value SsoLiveProxy(napi_env env, napi_callback_info info) {
 int HookedSetNamedProperty(napi_env env, napi_value object, const char* utf8name, napi_value value) {
     if (g_origSetNamedProperty == nullptr) {
         return 1;
-    }
     if (utf8name != nullptr) {
-        const int idx = g_namedCount.load();
-        if (idx < 512) {
-            NamedExport& rec = g_namedExports[idx];
+        const int total = g_namedCount.load();
+        bool known = false;
+        for (int i = 0; i < total; ++i) {
+            if (strcmp(g_namedExports[i].name, utf8name) == 0) {
+                known = true;
+                break;
+            }
+        }
+        if (!known && total < 2048) {
+            NamedExport& rec = g_namedExports[total];
             snprintf(rec.name, sizeof(rec.name), "%s", utf8name);
             rec.fn = reinterpret_cast<void*>(value);
             rec.owner = reinterpret_cast<void*>(object);
             g_namedCount.fetch_add(1);
             LogLine("[named] %s", utf8name);
-            if (strstr(utf8name, "sendSSO") != nullptr && g_api.createReference != nullptr && g_api.typeOf != nullptr) {
-                int32_t vtype = -1;
-                g_api.typeOf(env, value, &vtype);
-                g_ssoValueType.store(vtype);
-                LogLine("[named] sendSSO value type=%d", vtype);
-                napi_ref_t objRef = nullptr;
-                napi_ref_t fnRef = nullptr;
-                if (g_api.createReference(env, object, 1, &objRef) == 0 && objRef != nullptr) {
-                    g_ssoOwnerRef = objRef;
-                }
-                if (g_api.createReference(env, value, 1, &fnRef) == 0 && fnRef != nullptr) {
-                    g_ssoFnRef = fnRef;
-                }
-                LogLine("[named] sso refs owner=%p fn=%p", reinterpret_cast<void*>(g_ssoOwnerRef), reinterpret_cast<void*>(g_ssoFnRef));
-                napi_value liveProxy = nullptr;
-                if (vtype == 7 && g_api.createFunction != nullptr) {
-                    const int slot = g_ssoPairCount.load();
-                    if (slot < 8) {
-                        SsoPair& p = g_ssoPairs[slot];
-                        p.ownerRef = g_ssoOwnerRef;
-                        p.fnRef = g_ssoFnRef;
-                        g_ssoPairCount.fetch_add(1);
-                        if (g_api.createFunction(env, "ssoLiveProxy", NAPI_AUTO_LENGTH, &SsoLiveProxy, reinterpret_cast<void*>(&g_ssoPairs[slot]), &liveProxy) == 0 && liveProxy != nullptr) {
-                            LogLine("[named] sso replaced by live proxy slot=%d", slot);
-                            return g_origSetNamedProperty(env, object, utf8name, liveProxy);
-                        }
+        }
+        if ((strstr(utf8name, "sendSSO") != nullptr || strstr(utf8name, "SSO") != nullptr) &&
+            g_api.createReference != nullptr && g_api.typeOf != nullptr) {
+            int32_t vtype = -1;
+            g_api.typeOf(env, value, &vtype);
+            g_ssoValueType.store(vtype);
+            char ctor[96];
+            ctor[0] = 0;
+            napi_value ctorVal = nullptr;
+            napi_value ctorName = nullptr;
+            if (g_api.getNamedProperty != nullptr && g_api.getValueStringUtf8 != nullptr &&
+                g_api.getNamedProperty(env, object, "constructor", &ctorVal) == 0 && ctorVal != nullptr &&
+                g_api.getNamedProperty(env, ctorVal, "name", &ctorName) == 0 && ctorName != nullptr) {
+                size_t cn = 0;
+                g_api.getValueStringUtf8(env, ctorName, ctor, sizeof(ctor) - 1, &cn);
+            }
+            int onSession = 0;
+            napi_value sessVal = nullptr;
+            if (g_sessionRef != nullptr && g_api.getReferenceValue != nullptr &&
+                g_api.getReferenceValue(env, g_sessionRef, &sessVal) == 0 && sessVal != nullptr && sessVal == object) {
+                onSession = 1;
+            }
+            LogLine("[named] SSO name=%s type=%d owner=%p ctor=%s onSession=%d",
+                    utf8name, vtype, reinterpret_cast<void*>(object), ctor, onSession);
+            napi_ref_t objRef = nullptr;
+            napi_ref_t fnRef = nullptr;
+            if (g_api.createReference(env, object, 1, &objRef) == 0 && objRef != nullptr) {
+                g_ssoOwnerRef = objRef;
+            }
+            if (g_api.createReference(env, value, 1, &fnRef) == 0 && fnRef != nullptr) {
+                g_ssoFnRef = fnRef;
+            }
+            LogLine("[named] sso refs owner=%p fn=%p", reinterpret_cast<void*>(g_ssoOwnerRef), reinterpret_cast<void*>(g_ssoFnRef));
+            napi_value liveProxy = nullptr;
+            if (vtype == 7 && g_api.createFunction != nullptr) {
+                const int slot = g_ssoPairCount.load();
+                if (slot < 8) {
+                    SsoPair& p = g_ssoPairs[slot];
+                    p.ownerRef = g_ssoOwnerRef;
+                    p.fnRef = g_ssoFnRef;
+                    g_ssoPairCount.fetch_add(1);
+                    if (g_api.createFunction(env, "ssoLiveProxy", NAPI_AUTO_LENGTH, &SsoLiveProxy, reinterpret_cast<void*>(&g_ssoPairs[slot]), &liveProxy) == 0 && liveProxy != nullptr) {
+                        LogLine("[named] sso replaced by live proxy slot=%d", slot);
+                        return g_origSetNamedProperty(env, object, utf8name, liveProxy);
                     }
                 }
             }
         }
     }
+    }
     return g_origSetNamedProperty(env, object, utf8name, value);
 }
-
-napi_ref_t g_sessionRef = nullptr;
-napi_ref_t g_msgRef = nullptr;
 
 napi_value ExportsValue(napi_env env) {
     if (g_exportsRef == nullptr || g_api.getReferenceValue == nullptr) {
@@ -1100,6 +1172,85 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         }
         snprintf(diag, sizeof(diag), "gmprop=%s rc=%d type=%d", name, rc, t);
         LogLine("[gmprop] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__keysgm") == 0) {
+        napi_value gm = nullptr;
+        if (g_msgRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_msgRef, &gm) != 0 || gm == nullptr) {
+            const char* m = "no msgService";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        ReplyObjectDeep(env, req->requestId, gm);
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__callm") == 0) {
+        char diag[1200];
+        diag[0] = 0;
+        char name[128];
+        size_t copyLen = req->body.size() < sizeof(name) - 1 ? req->body.size() : sizeof(name) - 1;
+        memcpy(name, req->body.data(), copyLen);
+        name[copyLen] = 0;
+        napi_value gm = nullptr;
+        if (g_msgRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_msgRef, &gm) != 0 || gm == nullptr) {
+            const char* m = "no msgService";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        napi_value fn = nullptr;
+        int32_t ft = -1;
+        if (g_api.getNamedProperty(env, gm, name, &fn) != 0 || fn == nullptr) {
+            snprintf(diag, sizeof(diag), "callm=%s nofn", name);
+            LogLine("[callm] %s", diag);
+            nexuslab_linux_hook_send_reply(req->requestId, -2, diag, static_cast<uint32_t>(strlen(diag)));
+            delete req;
+            return;
+        }
+        if (g_api.typeOf != nullptr) {
+            g_api.typeOf(env, fn, &ft);
+        }
+        if (ft != 7) {
+            snprintf(diag, sizeof(diag), "callm=%s type=%d", name, ft);
+            LogLine("[callm] %s", diag);
+            nexuslab_linux_hook_send_reply(req->requestId, -3, diag, static_cast<uint32_t>(strlen(diag)));
+            delete req;
+            return;
+        }
+        napi_value argv[2];
+        napi_value str = nullptr;
+        napi_value buf = nullptr;
+        g_api.createStringUtf8(env, "OidbSvcTrpcTcp.0x9154_1", NAPI_AUTO_LENGTH, &str);
+        g_api.createBufferCopy(env, 2, "\x08\x01", nullptr, &buf);
+        argv[0] = str;
+        argv[1] = buf;
+        napi_value out = nullptr;
+        const int rc = g_api.callFunction(env, gm, fn, 2, argv, &out);
+        int32_t ot = -1;
+        if (rc == 0 && out != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, out, &ot);
+        }
+        char ex[300];
+        ex[0] = 0;
+        if (rc != 0 && g_api.getLastException != nullptr) {
+            napi_value exc = nullptr;
+            if (g_api.getLastException(env, &exc) == 0 && exc != nullptr) {
+                napi_value es = nullptr;
+                if (g_api.coerceToString != nullptr && g_api.coerceToString(env, exc, &es) == 0 && es != nullptr &&
+                    g_api.getValueStringUtf8 != nullptr) {
+                    size_t exLen = 0;
+                    g_api.getValueStringUtf8(env, es, ex, sizeof(ex) - 1, &exLen);
+                }
+            }
+        }
+        snprintf(diag, sizeof(diag), "callm=%s rc=%d out=%d exc=%s", name, rc, ot, ex);
+        LogLine("[callm] %s", diag);
         nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
         delete req;
         return;
