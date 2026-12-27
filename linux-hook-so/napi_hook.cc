@@ -702,6 +702,7 @@ int HookedSetNamedProperty(napi_env env, napi_value object, const char* utf8name
 }
 
 napi_ref_t g_sessionRef = nullptr;
+napi_ref_t g_msgRef = nullptr;
 
 napi_value ExportsValue(napi_env env) {
     if (g_exportsRef == nullptr || g_api.getReferenceValue == nullptr) {
@@ -1029,6 +1030,76 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         const int slrc = fn();
         snprintf(diag, sizeof(diag), "slstart rc=%d", slrc);
         LogLine("[sl] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__callgm") == 0) {
+        char diag[300];
+        diag[0] = 0;
+        napi_value sess = nullptr;
+        if (g_sessionRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_sessionRef, &sess) != 0 || sess == nullptr) {
+            const char* m = "no session";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        napi_value fn = nullptr;
+        const int prc = g_api.getNamedProperty(env, sess, "getMsgService", &fn);
+        int32_t ft = -1;
+        if (prc == 0 && fn != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, fn, &ft);
+        }
+        if (prc != 0 || fn == nullptr || ft != 7) {
+            snprintf(diag, sizeof(diag), "getMsgService prc=%d ft=%d", prc, ft);
+            LogLine("[callgm] %s", diag);
+            nexuslab_linux_hook_send_reply(req->requestId, -2, diag, static_cast<uint32_t>(strlen(diag)));
+            delete req;
+            return;
+        }
+        napi_value out = nullptr;
+        const int rc = g_api.callFunction(env, sess, fn, 0, nullptr, &out);
+        int32_t ot = -1;
+        if (rc == 0 && out != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, out, &ot);
+        }
+        if (rc == 0 && out != nullptr && ot == 5 && g_api.createReference != nullptr) {
+            napi_ref_t fresh = nullptr;
+            if (g_api.createReference(env, out, 1, &fresh) == 0 && fresh != nullptr) {
+                g_msgRef = fresh;
+                LogLine("[callgm] msgService captured type=%d", ot);
+            }
+        }
+        snprintf(diag, sizeof(diag), "callgm rc=%d type=%d msgref=%d", rc, ot, g_msgRef != nullptr ? 1 : 0);
+        LogLine("[callgm] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__propgm") == 0) {
+        char diag[400];
+        diag[0] = 0;
+        char name[128];
+        size_t copyLen = req->body.size() < sizeof(name) - 1 ? req->body.size() : sizeof(name) - 1;
+        memcpy(name, req->body.data(), copyLen);
+        name[copyLen] = 0;
+        napi_value gm = nullptr;
+        if (g_msgRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_msgRef, &gm) != 0 || gm == nullptr) {
+            const char* m = "no msgService";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        napi_value val = nullptr;
+        const int rc = g_api.getNamedProperty(env, gm, name, &val);
+        int32_t t = -1;
+        if (rc == 0 && val != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, val, &t);
+        }
+        snprintf(diag, sizeof(diag), "gmprop=%s rc=%d type=%d", name, rc, t);
+        LogLine("[gmprop] %s", diag);
         nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
         delete req;
         return;
