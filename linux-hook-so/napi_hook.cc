@@ -753,7 +753,23 @@ napi_value PromiseThenHandler(napi_env env, napi_callback_info info) {
                         for (size_t i = 0; i < copied && i < 16; ++i) {
                             ho += static_cast<size_t>(snprintf(head + ho, sizeof(head) - ho, "%02x", static_cast<unsigned char>(bytes[i])));
                         }
-                        LogLine("[bridge] sso reply code=%d rspLen=%zu hex=%.32s", resultCode, copied, head);
+                        char u8head[40];
+                        u8head[0] = 0;
+                        size_t u8ho = 0;
+                        size_t u8need = 0;
+                        if (g_api.getValueStringUtf8 != nullptr) {
+                            g_api.getValueStringUtf8(env, rspVal, nullptr, 0, &u8need);
+                            std::vector<char> u8(u8need + 1);
+                            size_t u8copied = 0;
+                            if (u8need > 0) {
+                                g_api.getValueStringUtf8(env, rspVal, u8.data(), u8need, &u8copied);
+                            }
+                            for (size_t i = 0; i < u8copied && i < 16; ++i) {
+                                u8ho += static_cast<size_t>(snprintf(u8head + u8ho, sizeof(u8head) - u8ho, "%02x", static_cast<unsigned char>(u8[i])));
+                            }
+                        }
+                        LogLine("[bridge] sso reply code=%d rspLen=%zu hex=%.32s u8len=%zu u8hex=%.32s",
+                                resultCode, copied, head, u8need, u8head);
                         nexuslab_linux_hook_send_reply(requestId, resultCode, bytes.data(), static_cast<uint32_t>(copied));
                         return nullptr;
                     }
@@ -857,6 +873,7 @@ napi_ref_t g_ssoOwnerRef = nullptr;
 napi_ref_t g_ssoFnRef = nullptr;
 napi_ref_t g_sessionRef = nullptr;
 napi_ref_t g_msgRef = nullptr;
+napi_ref_t g_svcRef = nullptr;
 struct SsoPair { napi_ref_t ownerRef; napi_ref_t fnRef; };
 SsoPair g_ssoPairs[8] = {};
 std::atomic<int> g_ssoPairCount{0};
@@ -1472,6 +1489,173 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
             return;
         }
         ReplyJsKeyDump(env, req->requestId, sess);
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__svc") == 0) {
+        char diag[300];
+        diag[0] = 0;
+        char name[128];
+        size_t copyLen = req->body.size() < sizeof(name) - 1 ? req->body.size() : sizeof(name) - 1;
+        memcpy(name, req->body.data(), copyLen);
+        name[copyLen] = 0;
+        napi_value sess = nullptr;
+        if (g_sessionRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_sessionRef, &sess) != 0 || sess == nullptr) {
+            const char* m = "no session";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        napi_value fn = nullptr;
+        int32_t ft = -1;
+        if (g_api.getNamedProperty(env, sess, name, &fn) != 0 || fn == nullptr) {
+            snprintf(diag, sizeof(diag), "svc=%s nofn", name);
+            nexuslab_linux_hook_send_reply(req->requestId, -2, diag, static_cast<uint32_t>(strlen(diag)));
+            delete req;
+            return;
+        }
+        if (g_api.typeOf != nullptr) {
+            g_api.typeOf(env, fn, &ft);
+        }
+        if (ft != 7) {
+            snprintf(diag, sizeof(diag), "svc=%s type=%d", name, ft);
+            nexuslab_linux_hook_send_reply(req->requestId, -3, diag, static_cast<uint32_t>(strlen(diag)));
+            delete req;
+            return;
+        }
+        napi_value out = nullptr;
+        const int rc = g_api.callFunction(env, sess, fn, 0, nullptr, &out);
+        int32_t ot = -1;
+        if (rc == 0 && out != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, out, &ot);
+        }
+        LogLine("[svc] %s rc=%d type=%d", name, rc, ot);
+        if (rc == 0 && out != nullptr && ot == 6 && g_api.createReference != nullptr) {
+            napi_ref_t fresh = nullptr;
+            if (g_api.createReference(env, out, 1, &fresh) == 0 && fresh != nullptr) {
+                g_svcRef = fresh;
+                ReplyJsKeyDump(env, req->requestId, out);
+                delete req;
+                return;
+            }
+        }
+        snprintf(diag, sizeof(diag), "svc=%s rc=%d type=%d", name, rc, ot);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__keyssvc") == 0) {
+        napi_value svc = nullptr;
+        if (g_svcRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_svcRef, &svc) != 0 || svc == nullptr) {
+            const char* m = "no svc";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        ReplyJsKeyDump(env, req->requestId, svc);
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__callsvc") == 0) {
+        char diag[1200];
+        diag[0] = 0;
+        char raw[160];
+        size_t copyLen = req->body.size() < sizeof(raw) - 1 ? req->body.size() : sizeof(raw) - 1;
+        memcpy(raw, req->body.data(), copyLen);
+        raw[copyLen] = 0;
+        int shape = 2;
+        char* bar = strchr(raw, '|');
+        if (bar != nullptr) {
+            *bar = 0;
+            shape = atoi(bar + 1);
+        }
+        napi_value svc = nullptr;
+        if (g_svcRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_svcRef, &svc) != 0 || svc == nullptr) {
+            const char* m = "no svc";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        napi_value fn = nullptr;
+        int32_t ft = -1;
+        if (g_api.getNamedProperty(env, svc, raw, &fn) != 0 || fn == nullptr) {
+            snprintf(diag, sizeof(diag), "callsvc=%s nofn", raw);
+            nexuslab_linux_hook_send_reply(req->requestId, -2, diag, static_cast<uint32_t>(strlen(diag)));
+            delete req;
+            return;
+        }
+        if (g_api.typeOf != nullptr) {
+            g_api.typeOf(env, fn, &ft);
+        }
+        if (ft != 7) {
+            snprintf(diag, sizeof(diag), "callsvc=%s type=%d", raw, ft);
+            nexuslab_linux_hook_send_reply(req->requestId, -3, diag, static_cast<uint32_t>(strlen(diag)));
+            delete req;
+            return;
+        }
+        napi_value argv[2];
+        size_t argc = 0;
+        if (shape >= 1) {
+            napi_value str = nullptr;
+            g_api.createStringUtf8(env, "OidbSvcTrpcTcp.0x9154_1", NAPI_AUTO_LENGTH, &str);
+            argv[argc++] = str;
+        }
+        if (shape >= 2) {
+            napi_value buf = nullptr;
+            g_api.createBufferCopy(env, 2, "\x08\x01", nullptr, &buf);
+            argv[argc++] = buf;
+        }
+        napi_value out = nullptr;
+        const int rc = g_api.callFunction(env, svc, fn, argc, argc > 0 ? argv : nullptr, &out);
+        int32_t ot = -1;
+        if (rc == 0 && out != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, out, &ot);
+        }
+        int promised = 0;
+        if (rc == 0 && out != nullptr && g_api.isPromise != nullptr) {
+            bool isP = false;
+            if (g_api.isPromise(env, out, &isP) == 0 && isP) {
+                const int slot = g_pendingPromiseCount.load();
+                if (slot < 8) {
+                    g_pendingPromises[slot].requestId = req->requestId;
+                    snprintf(g_pendingPromises[slot].method, sizeof(g_pendingPromises[slot].method), "%s", raw);
+                    g_pendingPromiseCount.fetch_add(1);
+                    napi_value thenFn = nullptr;
+                    if (g_api.getNamedProperty(env, out, "then", &thenFn) == 0 && thenFn != nullptr) {
+                        napi_value onOk = nullptr;
+                        napi_value onErr = nullptr;
+                        napi_value noop = nullptr;
+                        g_api.createFunction(env, "promiseOk", NAPI_AUTO_LENGTH, &PromiseResolveCb, &g_pendingPromises[slot], &onOk);
+                        g_api.createFunction(env, "promiseErr", NAPI_AUTO_LENGTH, &PromiseRejectCb, &g_pendingPromises[slot], &onErr);
+                        napi_value thenArgs[2];
+                        thenArgs[0] = onOk;
+                        thenArgs[1] = onErr;
+                        if (g_api.callFunction(env, out, thenFn, 2, thenArgs, &noop) == 0) {
+                            promised = 1;
+                        }
+                    }
+                }
+            }
+        }
+        char ex[300];
+        ex[0] = 0;
+        if (rc != 0 && g_api.getLastException != nullptr) {
+            napi_value exc = nullptr;
+            if (g_api.getLastException(env, &exc) == 0 && exc != nullptr) {
+                napi_value es = nullptr;
+                if (g_api.coerceToString != nullptr && g_api.coerceToString(env, exc, &es) == 0 && es != nullptr &&
+                    g_api.getValueStringUtf8 != nullptr) {
+                    size_t exLen = 0;
+                    g_api.getValueStringUtf8(env, es, ex, sizeof(ex) - 1, &exLen);
+                }
+            }
+        }
+        snprintf(diag, sizeof(diag), "callsvc=%s shape=%d rc=%d out=%d promised=%d exc=%s", raw, shape, rc, ot, promised, ex);
+        LogLine("[callsvc] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
         delete req;
         return;
     }
