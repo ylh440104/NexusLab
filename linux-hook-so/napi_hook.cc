@@ -21,6 +21,8 @@ extern "C" {
 int nexuslab_linux_hook_take_send(char* cmdBuf, size_t cmdCap, void* bodyBuf, size_t bodyCap, uint32_t* requestId, uint32_t* flags, size_t* bodyLenOut, int timeoutMs);
 int nexuslab_linux_hook_send_reply(uint32_t requestId, int32_t status, const void* body, uint32_t bodyLen);
 int nexuslab_linux_hook_is_logged_in(void);
+int nexuslab_linux_hook_send_recv_packet(const char* cmd, uint32_t seq, const char* uin, const void* body, uint32_t bodyLen);
+int nexuslab_linux_hook_login_uin(char* out, size_t cap);
 }
 #include <cstdarg>
 #include <fcntl.h>
@@ -323,7 +325,7 @@ bool IsInterestingName(const char* name, size_t length) {
 }
 
 void LogLine(const char* format, ...) {
-    char buffer[512];
+    char buffer[4096];
     va_list args;
     va_start(args, format);
     std::vsnprintf(buffer, sizeof(buffer), format, args);
@@ -341,7 +343,452 @@ DefinePropertiesFn g_origDefineProperties = nullptr;
 napi_value CaptureReplacement(napi_env env, napi_callback_info info) {
     return nullptr;
 }
+static char g_pushNames[8][40] = {
+    "onDispatchPush",
+    "onDispatchPushWithJson",
+    "onMsfPush",
+    "onSendSSOReply",
+    "onSendOidbReply",
+    "onNetReply",
+    "onDispatchRequestReply",
+    "",
+};
+std::atomic<uint32_t> g_pushSeq{1};
+napi_value PushProbeCb(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value argv[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+    void* data = nullptr;
+    if (g_api.getCbInfo != nullptr) {
+        g_api.getCbInfo(env, info, &argc, argv, nullptr, &data);
+    }
+    if (argc > 6) {
+        argc = 6;
+    }
+    const char* mname = data != nullptr ? static_cast<const char*>(data) : "?";
+    char line[512];
+    size_t off = static_cast<size_t>(snprintf(line, sizeof(line), "[pushprobe] %s argc=%zu", mname, argc));
+    char cmdBuf[160];
+    cmdBuf[0] = 0;
+    const void* bodyHit = nullptr;
+    size_t bodyLen = 0;
+    for (size_t i = 0; i < argc && off + 100 < sizeof(line); ++i) {
+        int32_t t = -1;
+        if (argv[i] != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, argv[i], &t);
+        }
+        if (t == 4 && g_api.getValueStringUtf8 != nullptr) {
+            char s[160];
+            s[0] = 0;
+            size_t n = 0;
+            g_api.getValueStringUtf8(env, argv[i], s, sizeof(s) - 1, &n);
+            off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, " a%zu=str(%zu)%.100s", i, n, s));
+            if (cmdBuf[0] == 0 && strstr(s, "MsgPush") != nullptr) {
+                snprintf(cmdBuf, sizeof(cmdBuf), "%s", s);
+            }
+        } else if (t == 6 && g_api.isBuffer != nullptr && g_api.getBufferInfo != nullptr &&
+                   g_api.typeOf(env, argv[i], &t) == 0) {
+            bool ib = false;
+            g_api.isBuffer(env, argv[i], &ib);
+            if (ib) {
+                void* bd = nullptr;
+                size_t bl = 0;
+                g_api.getBufferInfo(env, argv[i], &bd, &bl);
+                const uint8_t* bp = static_cast<const uint8_t*>(bd);
+                off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, " a%zu=buf(%zu)%02x%02x%02x%02x",
+                                                    i, bl,
+                                                    bl > 0 && bp ? bp[0] : 0,
+                                                    bl > 1 && bp ? bp[1] : 0,
+                                                    bl > 2 && bp ? bp[2] : 0,
+                                                    bl > 3 && bp ? bp[3] : 0));
+                if (bodyHit == nullptr && bl > 0) {
+                    bodyHit = bd;
+                    bodyLen = bl;
+                }
+            } else {
+                off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, " a%zu=obj", i));
+            }
+        } else {
+            off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, " a%zu=type%d", i, t));
+        }
+    }
+    LogLine("%s", line);
+    if (cmdBuf[0] != 0 && bodyHit != nullptr) {
+        char uin[24];
+        uin[0] = 0;
+        nexuslab_linux_hook_login_uin(uin, sizeof(uin));
+        const int rc = nexuslab_linux_hook_send_recv_packet(cmdBuf, g_pushSeq.fetch_add(1), uin, bodyHit, static_cast<uint32_t>(bodyLen));
+        LogLine("[pushprobe] forward cmd=%.80s len=%zu uin=%s rc=%d", cmdBuf, bodyLen, uin, rc);
+    }
+    return nullptr;
+}
 
+void LogObjectTree(napi_env env, napi_value obj, int depth, int maxDepth) {
+    if (obj == nullptr || depth > maxDepth || g_api.getPropertyNames == nullptr) {
+        return;
+    }
+    napi_value names = nullptr;
+    if (g_api.getPropertyNames(env, obj, &names) != 0 || names == nullptr) {
+        return;
+    }
+    uint32_t n = 0;
+    g_api.getArrayLength(env, names, &n);
+    char line[3200];
+    size_t off = static_cast<size_t>(snprintf(line, sizeof(line), "[tree%d(%u)] ", depth, n));
+    uint32_t recurseIdx[8];
+    int recurseCount = 0;
+    for (uint32_t i = 0; i < n && i < 60 && off + 70 < sizeof(line); ++i) {
+        napi_value key = nullptr;
+        g_api.getElement(env, names, i, &key);
+        char ks[40];
+        ks[0] = 0;
+        size_t kn = 0;
+        if (key != nullptr && g_api.getValueStringUtf8 != nullptr) {
+            g_api.getValueStringUtf8(env, key, ks, sizeof(ks) - 1, &kn);
+        }
+        napi_value val = nullptr;
+        if (key != nullptr && g_api.getProperty != nullptr) {
+            g_api.getProperty(env, obj, key, &val);
+        }
+        int32_t vt = -1;
+        if (val != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, val, &vt);
+        }
+        if (vt == 4 && g_api.getValueStringUtf8 != nullptr) {
+            char vs[64];
+            vs[0] = 0;
+            size_t vn = 0;
+            g_api.getValueStringUtf8(env, val, vs, sizeof(vs) - 1, &vn);
+            off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, "%s=s:%.48s;", ks, vs));
+        } else if (vt == 3 && g_api.getValueDoubleFn != nullptr) {
+            double d = 0;
+            g_api.getValueDoubleFn(env, val, &d);
+            off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, "%s=%lld;", ks, static_cast<long long>(d)));
+        } else if (vt == 2) {
+            bool bv = false;
+            if (g_api.getValueBool != nullptr) {
+                g_api.getValueBool(env, val, &bv);
+            }
+            off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, "%s=%s;", ks, bv ? "true" : "false"));
+        } else if (vt == 6) {
+            off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, "%s=obj;", ks));
+            if (recurseCount < 8 && depth < maxDepth) {
+                recurseIdx[recurseCount++] = i;
+            }
+        } else if (vt == 7) {
+            off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, "%s=fn;", ks));
+        } else {
+            off += static_cast<size_t>(snprintf(line + off, sizeof(line) - off, "%s=t%d;", ks, vt));
+        }
+    }
+    LogLine("%s", line);
+    for (int r = 0; r < recurseCount && depth < maxDepth; ++r) {
+        napi_value key = nullptr;
+        napi_value val = nullptr;
+        g_api.getElement(env, names, recurseIdx[r], &key);
+        if (key != nullptr && g_api.getProperty != nullptr) {
+            g_api.getProperty(env, obj, key, &val);
+        }
+        if (val != nullptr) {
+            LogObjectTree(env, val, depth + 1, maxDepth);
+        }
+    }
+}
+static void PbVarint(std::vector<uint8_t>& o, uint64_t v) {
+    while (v >= 0x80) {
+        o.push_back(static_cast<uint8_t>(v | 0x80));
+        v >>= 7;
+    }
+    o.push_back(static_cast<uint8_t>(v));
+}
+static void PbKey(std::vector<uint8_t>& o, uint32_t f, uint32_t wt) {
+    PbVarint(o, (static_cast<uint64_t>(f) << 3) | wt);
+}
+static void PbUint(std::vector<uint8_t>& o, uint32_t f, uint64_t v) {
+    PbKey(o, f, 0);
+    PbVarint(o, v);
+}
+static void PbBlob(std::vector<uint8_t>& o, uint32_t f, const void* d, size_t n) {
+    PbKey(o, f, 2);
+    PbVarint(o, n);
+    if (n > 0 && d != nullptr) {
+        const uint8_t* p = static_cast<const uint8_t*>(d);
+        o.insert(o.end(), p, p + n);
+    }
+}
+static void PbStr(std::vector<uint8_t>& o, uint32_t f, const char* s) {
+    PbBlob(o, f, s, s != nullptr ? strlen(s) : 0);
+}
+static bool GetPropStr(napi_env env, napi_value obj, const char* name, char* out, size_t cap) {
+    if (obj == nullptr || g_api.getNamedProperty == nullptr || g_api.getValueStringUtf8 == nullptr) {
+        return false;
+    }
+    napi_value v = nullptr;
+    if (g_api.getNamedProperty(env, obj, name, &v) != 0 || v == nullptr) {
+        return false;
+    }
+    int32_t t = -1;
+    g_api.typeOf(env, v, &t);
+    if (t != 4) {
+        return false;
+    }
+    size_t n = 0;
+    g_api.getValueStringUtf8(env, v, out, cap - 1, &n);
+    out[n < cap ? n : cap - 1] = 0;
+    return true;
+}
+static long long GetPropInt(napi_env env, napi_value obj, const char* name) {
+    if (obj == nullptr || g_api.getNamedProperty == nullptr) {
+        return 0;
+    }
+    napi_value v = nullptr;
+    if (g_api.getNamedProperty(env, obj, name, &v) != 0 || v == nullptr) {
+        return 0;
+    }
+    int32_t t = -1;
+    g_api.typeOf(env, v, &t);
+    if (t == 3 && g_api.getValueDoubleFn != nullptr) {
+        double d = 0;
+        g_api.getValueDoubleFn(env, v, &d);
+        return static_cast<long long>(d);
+    }
+    if (t == 4 && g_api.getValueStringUtf8 != nullptr) {
+        char s[40];
+        s[0] = 0;
+        size_t n = 0;
+        g_api.getValueStringUtf8(env, v, s, sizeof(s) - 1, &n);
+        return strtoll(s, nullptr, 10);
+    }
+    return 0;
+}
+static char g_lastForwardedMsgId[40] = {0};
+static void TryForwardIncomingMessage(napi_env env, napi_value msgObj) {
+    char senderUid[96];
+    senderUid[0] = 0;
+    if (!GetPropStr(env, msgObj, "senderUid", senderUid, sizeof(senderUid)) || senderUid[0] == 0) {
+        return;
+    }
+    char msgIdS[40];
+    msgIdS[0] = 0;
+    GetPropStr(env, msgObj, "msgId", msgIdS, sizeof(msgIdS));
+    if (msgIdS[0] == 0 || strcmp(msgIdS, g_lastForwardedMsgId) == 0) {
+        return;
+    }
+    const long long chatType = GetPropInt(env, msgObj, "chatType");
+    const uint32_t senderUin = static_cast<uint32_t>(GetPropInt(env, msgObj, "senderUin"));
+    const uint32_t msgTime = static_cast<uint32_t>(GetPropInt(env, msgObj, "msgTime"));
+    const uint32_t clientSeq = static_cast<uint32_t>(GetPropInt(env, msgObj, "clientSeq"));
+    const uint32_t msgSeq = static_cast<uint32_t>(GetPropInt(env, msgObj, "msgSeq"));
+    const uint64_t msgId = strtoull(msgIdS, nullptr, 10);
+    std::vector<uint8_t> rh;
+    PbUint(rh, 1, senderUin);
+    PbStr(rh, 2, senderUid);
+    std::vector<uint8_t> ch;
+    const uint32_t wireType = chatType == 1 ? 166u : 82u;
+    PbUint(ch, 1, wireType);
+    PbUint(ch, 2, 0);
+    PbUint(ch, 4, static_cast<uint32_t>(msgId & 0xffffffffULL));
+    PbUint(ch, 5, clientSeq);
+    PbUint(ch, 6, msgTime);
+    PbUint(ch, 11, msgSeq);
+    std::vector<uint8_t> rt;
+    napi_value elems = nullptr;
+    if (g_api.getNamedProperty != nullptr && g_api.getNamedProperty(env, msgObj, "elements", &elems) == 0 &&
+        elems != nullptr) {
+        uint32_t cnt = 0;
+        g_api.getArrayLength(env, elems, &cnt);
+        for (uint32_t i = 0; i < cnt && i < 32; ++i) {
+            napi_value el = nullptr;
+            g_api.getElement(env, elems, i, &el);
+            if (el == nullptr) {
+                continue;
+            }
+            const long long et = GetPropInt(env, el, "elementType");
+            std::vector<uint8_t> eb;
+            if (et == 1) {
+                napi_value te = nullptr;
+                if (g_api.getNamedProperty(env, el, "textElement", &te) == 0 && te != nullptr) {
+                    char content[2048];
+                    content[0] = 0;
+                    GetPropStr(env, te, "content", content, sizeof(content));
+                    std::vector<uint8_t> tb;
+                    PbStr(tb, 1, content);
+                    PbBlob(eb, 1, tb.data(), tb.size());
+                }
+            } else if (et == 2) {
+                napi_value fe = nullptr;
+                if (g_api.getNamedProperty(env, el, "faceElement", &fe) == 0 && fe != nullptr) {
+                    long long faceIndex = GetPropInt(env, fe, "faceIndex");
+                    if (faceIndex == 0) {
+                        faceIndex = GetPropInt(env, fe, "faceId");
+                    }
+                    std::vector<uint8_t> fb;
+                    PbUint(fb, 1, static_cast<uint32_t>(faceIndex));
+                    PbBlob(eb, 2, fb.data(), fb.size());
+                }
+            }
+            if (!eb.empty()) {
+                PbBlob(rt, 2, eb.data(), eb.size());
+            }
+        }
+    }
+    std::vector<uint8_t> mb;
+    PbBlob(mb, 1, rt.data(), rt.size());
+    std::vector<uint8_t> pmb;
+    PbBlob(pmb, 1, rh.data(), rh.size());
+    PbBlob(pmb, 2, ch.data(), ch.size());
+    PbBlob(pmb, 3, mb.data(), mb.size());
+    std::vector<uint8_t> pm;
+    PbBlob(pm, 1, pmb.data(), pmb.size());
+    char uin[24];
+    uin[0] = 0;
+    nexuslab_linux_hook_login_uin(uin, sizeof(uin));
+    const int rc = nexuslab_linux_hook_send_recv_packet("trpc.msg.olpush.OlPushService.MsgPush",
+                                                        g_pushSeq.fetch_add(1), uin, pm.data(),
+                                                        static_cast<uint32_t>(pm.size()));
+    snprintf(g_lastForwardedMsgId, sizeof(g_lastForwardedMsgId), "%s", msgIdS);
+    LogLine("[push] MsgPush forwarded bytes=%zu uin=%s rc=%d chatType=%lld senderUin=%u",
+            pm.size(), uin, rc, chatType, senderUin);
+}
+static CallFunctionFn g_origCallFunction = nullptr;
+int HookedCallFunction(napi_env env, napi_value recv, napi_value func, size_t argc, const napi_value* argv, napi_value* result) {
+    if (argc <= 6 && argc >= 1 && argv != nullptr && g_api.typeOf != nullptr &&
+        g_api.isBuffer != nullptr && g_api.getBufferInfo != nullptr && g_api.getValueStringUtf8 != nullptr) {
+        bool interesting = false;
+        char strbuf[360];
+        size_t off = static_cast<size_t>(snprintf(strbuf, sizeof(strbuf), "argc=%zu", argc));
+        for (size_t i = 0; i < argc && i < 6; ++i) {
+            int32_t t = -1;
+            if (argv[i] != nullptr) {
+                g_api.typeOf(env, argv[i], &t);
+            }
+            if (t == 4 && off + 80 < sizeof(strbuf)) {
+                char s[80];
+                s[0] = 0;
+                size_t n = 0;
+                g_api.getValueStringUtf8(env, argv[i], s, sizeof(s) - 1, &n);
+                off += static_cast<size_t>(snprintf(strbuf + off, sizeof(strbuf) - off, " s%zu=%.64s", i, s));
+                if (strstr(s, "olpush") != nullptr || strstr(s, "MsgPush") != nullptr) {
+                    interesting = true;
+                }
+            } else if (t == 6 && off + 60 < sizeof(strbuf)) {
+                bool ib = false;
+                g_api.isBuffer(env, argv[i], &ib);
+                if (ib) {
+                    void* d = nullptr;
+                    size_t n = 0;
+                    g_api.getBufferInfo(env, argv[i], &d, &n);
+                    const unsigned char* bp = static_cast<const unsigned char*>(d);
+                    off += static_cast<size_t>(snprintf(strbuf + off, sizeof(strbuf) - off, " b%zu=%zu:%02x%02x%02x%02x",
+                                                        i, n,
+                                                        n > 0 && bp ? bp[0] : 0, n > 1 && bp ? bp[1] : 0,
+                                                        n > 2 && bp ? bp[2] : 0, n > 3 && bp ? bp[3] : 0));
+                    if (strbuf[0] != 0 && (strncmp(strbuf, "argc=1", 6) != 0) && n > 16) {
+                        interesting = true;
+                    }
+                }
+            }
+        }
+        if (interesting) {
+            LogLine("[callfn] %s", strbuf);
+        } else if (argc >= 1 && argc <= 3 && argv[0] != nullptr) {
+            int32_t t0 = -1;
+            g_api.typeOf(env, argv[0], &t0);
+            if (t0 == 6 && g_api.getNamedProperty != nullptr && g_api.getValueInt32 != nullptr) {
+                napi_value lv = nullptr;
+                if (g_api.getNamedProperty(env, argv[0], "length", &lv) == 0 && lv != nullptr) {
+                    int32_t lt = -1;
+                    g_api.typeOf(env, lv, &lt);
+                    if (lt == 3) {
+                        int32_t ln = -1;
+                        g_api.getValueInt32(env, lv, &ln);
+                        char fnName[64];
+                        fnName[0] = 0;
+                        if (g_api.getValueStringUtf8 != nullptr) {
+                            napi_value fnv = nullptr;
+                            if (g_api.getNamedProperty(env, func, "name", &fnv) == 0 && fnv != nullptr) {
+                                size_t fnn = 0;
+                                g_api.getValueStringUtf8(env, fnv, fnName, sizeof(fnName) - 1, &fnn);
+                            }
+                        }
+                        LogLine("[callfn-arr] argc=%zu len=%d fn=%s", argc, ln, fnName);
+                        if (ln > 0 && g_api.getElement != nullptr && g_api.getPropertyNames != nullptr &&
+                            g_api.getProperty != nullptr && g_api.getArrayLength != nullptr) {
+                            napi_value elem = nullptr;
+                            g_api.getElement(env, argv[0], 0, &elem);
+                            if (elem != nullptr) {
+                                napi_value names = nullptr;
+                                if (g_api.getPropertyNames(env, elem, &names) == 0 && names != nullptr) {
+                                    uint32_t kn = 0;
+                                    g_api.getArrayLength(env, names, &kn);
+                                    char kb[520];
+                                    size_t ko = 0;
+                                    kb[0] = 0;
+                                    for (uint32_t i = 0; i < kn && i < 30 && ko + 60 < sizeof(kb); ++i) {
+                                        napi_value key = nullptr;
+                                        g_api.getElement(env, names, i, &key);
+                                        char ks[48];
+                                        ks[0] = 0;
+                                        size_t knum = 0;
+                                        if (key != nullptr) {
+                                            g_api.getValueStringUtf8(env, key, ks, sizeof(ks) - 1, &knum);
+                                        }
+                                        napi_value val = nullptr;
+                                        if (key != nullptr) {
+                                            g_api.getProperty(env, elem, key, &val);
+                                        }
+                                        int32_t vt = -1;
+                                        if (val != nullptr) {
+                                            g_api.typeOf(env, val, &vt);
+                                        }
+                                        if (vt == 4 && g_api.getValueStringUtf8 != nullptr) {
+                                            char vs[48];
+                                            vs[0] = 0;
+                                            size_t vn = 0;
+                                            g_api.getValueStringUtf8(env, val, vs, sizeof(vs) - 1, &vn);
+                                            ko += static_cast<size_t>(snprintf(kb + ko, sizeof(kb) - ko, "%s=s:%.24s;", ks, vs));
+                                        } else if (vt == 3 && g_api.getValueDoubleFn != nullptr) {
+                                            double d = 0;
+                                            g_api.getValueDoubleFn(env, val, &d);
+                                            ko += static_cast<size_t>(snprintf(kb + ko, sizeof(kb) - ko, "%s=%lld;", ks, static_cast<long long>(d)));
+                                        } else {
+                                            ko += static_cast<size_t>(snprintf(kb + ko, sizeof(kb) - ko, "%s:t%d;", ks, vt));
+                                        }
+                                    }
+                                    LogLine("[callfn-arr-el] %s", kb);
+                                    napi_value msgIdProbe = nullptr;
+                                    if (g_api.getNamedProperty != nullptr &&
+                                        g_api.getNamedProperty(env, elem, "msgId", &msgIdProbe) == 0 &&
+                                        msgIdProbe != nullptr) {
+                                        int32_t mt = -1;
+                                        if (g_api.typeOf != nullptr) {
+                                            g_api.typeOf(env, msgIdProbe, &mt);
+                                        }
+                                        if (mt == 4) {
+                                            LogObjectTree(env, elem, 0, 3);
+                                        }
+                                    }
+                                    napi_value elemsProbe = nullptr;
+                                    if (g_api.getNamedProperty != nullptr &&
+                                        g_api.getNamedProperty(env, elem, "elements", &elemsProbe) == 0 &&
+                                        elemsProbe != nullptr) {
+                                        int32_t e2t = -1;
+                                        if (g_api.typeOf != nullptr) {
+                                            g_api.typeOf(env, elemsProbe, &e2t);
+                                        }
+                                        if (e2t == 6) {
+                                            TryForwardIncomingMessage(env, elem);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return g_origCallFunction(env, recv, func, argc, argv, result);
+}
 struct SendBridgeRequest {
     uint32_t requestId;
     char cmd[256];
@@ -2237,6 +2684,42 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         delete req;
         return;
     }
+    if (strcmp(req->cmd, "__hookpush") == 0) {
+        char diag[600];
+        size_t off = 0;
+        diag[0] = 0;
+        napi_value sess = nullptr;
+        if (g_sessionRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_sessionRef, &sess) != 0 || sess == nullptr) {
+            const char* m = "no session";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        for (int i = 0; g_pushNames[i][0] != 0; ++i) {
+            napi_value cur = nullptr;
+            if (g_api.getNamedProperty == nullptr ||
+                g_api.getNamedProperty(env, sess, g_pushNames[i], &cur) != 0 || cur == nullptr) {
+                off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off, "%s:miss;", g_pushNames[i]));
+                continue;
+            }
+            napi_value cb = nullptr;
+            if (g_api.createFunction == nullptr ||
+                g_api.createFunction(env, g_pushNames[i], NAPI_AUTO_LENGTH, &PushProbeCb, g_pushNames[i], &cb) != 0 ||
+                cb == nullptr) {
+                off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off, "%s:mkcbfail;", g_pushNames[i]));
+                continue;
+            }
+            const int rc = g_api.setNamedProperty != nullptr
+                               ? g_api.setNamedProperty(env, sess, g_pushNames[i], cb)
+                               : -99;
+            off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off, "%s:rc%d;", g_pushNames[i], rc));
+        }
+        LogLine("[hookpush] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(off));
+        delete req;
+        return;
+    }
     if (strcmp(req->cmd, "__names") == 0) {
         char buf[6144];
         size_t off = 0;
@@ -2360,6 +2843,36 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         ReplyWithObjectKeys(env, req->requestId, g_exportsRef != nullptr ? ExportsValue(env) : nullptr);
         delete req;
         return;
+    }
+    if (g_msgRef == nullptr && g_sessionRef != nullptr && g_api.getNamedProperty != nullptr &&
+        g_api.callFunction != nullptr && g_api.createReference != nullptr && g_api.getReferenceValue != nullptr) {
+        napi_value sess = nullptr;
+        if (g_api.getReferenceValue(env, g_sessionRef, &sess) == 0 && sess != nullptr) {
+            napi_value getMsg = nullptr;
+            if (g_api.getNamedProperty(env, sess, "getMsgService", &getMsg) == 0 && getMsg != nullptr) {
+                int32_t gt = -1;
+                if (g_api.typeOf != nullptr) {
+                    g_api.typeOf(env, getMsg, &gt);
+                }
+                if (gt == 7) {
+                    napi_value gmVal = nullptr;
+                    const int gmc = g_api.callFunction(env, sess, getMsg, 0, nullptr, &gmVal);
+                    int32_t gmt = -1;
+                    if (gmc == 0 && gmVal != nullptr && g_api.typeOf != nullptr) {
+                        g_api.typeOf(env, gmVal, &gmt);
+                    }
+                    if (gmc == 0 && gmVal != nullptr && gmt == 6) {
+                        napi_ref_t gmRef = nullptr;
+                        if (g_api.createReference(env, gmVal, 1, &gmRef) == 0 && gmRef != nullptr) {
+                            g_msgRef = gmRef;
+                            LogLine("[bridge] msgService acquired on demand");
+                        }
+                    } else {
+                        LogLine("[bridge] on-demand getMsgService rc=%d type=%d", gmc, gmt);
+                    }
+                }
+            }
+        }
     }
     if (g_msgRef != nullptr) {
         napi_value gm = nullptr;
@@ -2700,6 +3213,33 @@ napi_value ProxyDispatchBySlot(int slotIndex, napi_env env, napi_callback_info i
                 g_sessionRef = fresh;
                 LogLine("[proxy] session captured from %s", slot.name);
                 LogLine("[proxy] session captured; sso pair path will be used");
+                if (g_msgRef == nullptr && g_api.getNamedProperty != nullptr && g_api.callFunction != nullptr &&
+                    g_api.createReference != nullptr) {
+                    napi_value getMsg = nullptr;
+                    if (g_api.getNamedProperty(env, out, "getMsgService", &getMsg) == 0 && getMsg != nullptr) {
+                        int32_t gt = -1;
+                        if (g_api.typeOf != nullptr) {
+                            g_api.typeOf(env, getMsg, &gt);
+                        }
+                        if (gt == 7) {
+                            napi_value gm = nullptr;
+                            const int gmc = g_api.callFunction(env, out, getMsg, 0, nullptr, &gm);
+                            int32_t gmt = -1;
+                            if (gmc == 0 && gm != nullptr && g_api.typeOf != nullptr) {
+                                g_api.typeOf(env, gm, &gmt);
+                            }
+                            if (gmc == 0 && gm != nullptr && gmt == 6) {
+                                napi_ref_t gmRef = nullptr;
+                                if (g_api.createReference(env, gm, 1, &gmRef) == 0 && gmRef != nullptr) {
+                                    g_msgRef = gmRef;
+                                    LogLine("[proxy] auto msgService captured");
+                                }
+                            } else {
+                                LogLine("[proxy] auto msgService call rc=%d type=%d", gmc, gmt);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -3313,6 +3853,16 @@ void InstallNapiHooksLocked() {
     }
     LogLine("[napi-hook] napi api resolved; createFunction=%p",
             reinterpret_cast<void*>(g_api.createFunction));
+    if (g_api.callFunction != nullptr && g_origCallFunction == nullptr) {
+        void* cfTramp = nullptr;
+        if (nexuslab_inline::Install(reinterpret_cast<void*>(g_api.callFunction),
+                                     reinterpret_cast<void*>(&HookedCallFunction), &cfTramp)) {
+            g_origCallFunction = reinterpret_cast<CallFunctionFn>(cfTramp);
+            LogLine("[callfn] napi_call_function hooked; trampoline=%p", cfTramp);
+        } else {
+            LogLine("[callfn] inline hook on napi_call_function FAILED");
+        }
+    }
 
     void* trampoline = nullptr;
     void* target = reinterpret_cast<void*>(g_api.createFunction);

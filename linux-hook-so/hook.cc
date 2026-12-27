@@ -386,6 +386,7 @@ bool TakeSendRequest(SendRequest* out, int timeoutMs) {
 
 
 std::atomic<int> g_controlFd{-1};
+std::atomic<int> g_recvFd{-1};
 std::mutex g_replyRouteMutex;
 struct ReplyRoute { uint32_t id; int fd; };
 ReplyRoute g_replyRoutes[64];
@@ -433,7 +434,39 @@ extern "C" int nexuslab_linux_hook_send_reply(uint32_t requestId, int32_t status
     }
     return WriteAll(fd, out.data(), out.size()) ? 1 : 0;
 }
-
+extern "C" int nexuslab_linux_hook_send_recv_packet(const char* cmd, uint32_t seq, const char* uin, const void* body, uint32_t bodyLen) {
+    const int fd = g_recvFd.load();
+    if (fd < 0) {
+        return 0;
+    }
+    const uint32_t cmdLen = cmd != nullptr ? static_cast<uint32_t>(std::strlen(cmd)) : 0;
+    const uint32_t uinLen = uin != nullptr ? static_cast<uint32_t>(std::strlen(uin)) : 0;
+    const uint32_t boundedBody = bodyLen > kMaxBody ? kMaxBody : bodyLen;
+    std::vector<uint8_t> out(kHeaderSize + cmdLen + uinLen + boundedBody);
+    BuildHeader(out.data(), 6, 0, 0, 0, seq, cmdLen, boundedBody, uinLen);
+    if (cmdLen > 0) {
+        std::memcpy(out.data() + kHeaderSize, cmd, cmdLen);
+    }
+    if (uinLen > 0) {
+        std::memcpy(out.data() + kHeaderSize + cmdLen, uin, uinLen);
+    }
+    if (boundedBody > 0 && body != nullptr) {
+        std::memcpy(out.data() + kHeaderSize + cmdLen + uinLen, body, boundedBody);
+    }
+    return WriteAll(fd, out.data(), out.size()) ? 1 : 0;
+}
+extern "C" int nexuslab_linux_hook_login_uin(char* out, size_t cap) {
+    if (out == nullptr || cap == 0) {
+        return 0;
+    }
+    LoginSnapshot snap = DetectLoginState();
+    if (!snap.loggedIn) {
+        out[0] = '\0';
+        return 0;
+    }
+    std::snprintf(out, cap, "%llu", snap.uin);
+    return 1;
+}
 extern "C" int nexuslab_linux_hook_take_send(char* cmdBuf, size_t cmdCap, void* bodyBuf, size_t bodyCap, uint32_t* requestId, uint32_t* flags, size_t* bodyLenOut, int timeoutMs) {
     SendRequest req;
     if (!TakeSendRequest(&req, timeoutMs)) {
@@ -571,6 +604,7 @@ void ControlLoop() {
 }
 
 void RecvSession(int fd) {
+    g_recvFd.store(fd);
     SendHello(fd, g_recvPath, static_cast<uint32_t>(::getpid()));
     while (!g_stopping.load()) {
         struct pollfd pfd = { fd, POLLIN, 0 };
@@ -580,6 +614,7 @@ void RecvSession(int fd) {
         uint8_t head[kHeaderSize];
         if (!ReadAll(fd, head, kHeaderSize)) break;
     }
+    if (g_recvFd.load() == fd) g_recvFd.store(-1);
     ::close(fd);
 }
 
