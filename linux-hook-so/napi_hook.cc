@@ -57,6 +57,7 @@ typedef int (*GetPropertyFn)(napi_env, napi_value, napi_value, napi_value*);
 typedef int (*NapiUnwrapFn)(napi_env, napi_value, void**);
 typedef int (*GetCbInfoFn)(napi_env, napi_callback_info, size_t*, napi_value*, napi_value*, void**);
 typedef int (*GetValueStringUtf8Fn)(napi_env, napi_value, char*, size_t, size_t*);
+typedef int (*GetValueStringLatin1Fn)(napi_env, napi_value, char*, size_t, size_t*);
 typedef int (*TypeofFn)(napi_env, napi_value, int*);
 typedef int (*GetValueExternalFn)(napi_env, napi_value, void**);
 typedef int (*CreateExternalFn)(napi_env, void*, napi_value*);
@@ -109,6 +110,7 @@ struct NapiApi {
     CreateFunctionFn createFunction = nullptr;
     GetCbInfoFn getCbInfo = nullptr;
     GetValueStringUtf8Fn getValueStringUtf8 = nullptr;
+    GetValueStringLatin1Fn getValueStringLatin1 = nullptr;
     TypeofFn typeOf = nullptr;
     CreateArrayFn createArray = nullptr;
     CreateObjectFn createObject = nullptr;
@@ -178,6 +180,7 @@ bool LoadNapiApi() {
     NEXUS_BIND(createFunction, "napi_create_function")
     NEXUS_BIND(getCbInfo, "napi_get_cb_info")
     NEXUS_BIND(getValueStringUtf8, "napi_get_value_string_utf8")
+    g_api.getValueStringLatin1 = reinterpret_cast<decltype(g_api.getValueStringLatin1)>(ResolveSymbol("napi_get_value_string_latin1"));
     NEXUS_BIND(typeOf, "napi_typeof")
     NEXUS_BIND(createArray, "napi_create_array")
     NEXUS_BIND(createObject, "napi_create_object")
@@ -722,6 +725,58 @@ napi_value PromiseThenHandler(napi_env env, napi_callback_info info) {
     g_api.getCbInfo(env, info, &argc, argv, nullptr, &data);
     const uint32_t requestId = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(data));
     napi_value value = argc > 0 ? argv[0] : nullptr;
+    if (value != nullptr && g_api.typeOf != nullptr && g_api.getNamedProperty != nullptr) {
+        int32_t vt = -1;
+        g_api.typeOf(env, value, &vt);
+        if (vt == 6) {
+            napi_value resultVal = nullptr;
+            napi_value rspVal = nullptr;
+            napi_value errVal = nullptr;
+            int resultCode = 0;
+            if (g_api.getNamedProperty(env, value, "result", &resultVal) == 0 && resultVal != nullptr &&
+                g_api.getValueInt32 != nullptr) {
+                g_api.getValueInt32(env, resultVal, &resultCode);
+                if (g_api.getNamedProperty(env, value, "rsp", &rspVal) == 0 && rspVal != nullptr) {
+                    int32_t st = -1;
+                    g_api.typeOf(env, rspVal, &st);
+                    if (st == 4 && g_api.getValueStringLatin1 != nullptr) {
+                        size_t need = 0;
+                        g_api.getValueStringLatin1(env, rspVal, nullptr, 0, &need);
+                        std::vector<char> bytes(need + 1);
+                        size_t copied = 0;
+                        if (need > 0) {
+                            g_api.getValueStringLatin1(env, rspVal, bytes.data(), need, &copied);
+                        }
+                        char head[40];
+                        head[0] = 0;
+                        size_t ho = 0;
+                        for (size_t i = 0; i < copied && i < 16; ++i) {
+                            ho += static_cast<size_t>(snprintf(head + ho, sizeof(head) - ho, "%02x", static_cast<unsigned char>(bytes[i])));
+                        }
+                        LogLine("[bridge] sso reply code=%d rspLen=%zu hex=%.32s", resultCode, copied, head);
+                        nexuslab_linux_hook_send_reply(requestId, resultCode, bytes.data(), static_cast<uint32_t>(copied));
+                        return nullptr;
+                    }
+                }
+                if (g_api.getNamedProperty(env, value, "errMsg", &errVal) == 0 && errVal != nullptr &&
+                    g_api.coerceToString != nullptr && g_api.getValueStringUtf8 != nullptr) {
+                    napi_value s = nullptr;
+                    if (g_api.coerceToString(env, errVal, &s) == 0 && s != nullptr) {
+                        char msg[512];
+                        msg[0] = 0;
+                        size_t n = 0;
+                        g_api.getValueStringUtf8(env, s, msg, sizeof(msg) - 1, &n);
+                        LogLine("[bridge] sso error code=%d errMsg=%s", resultCode, msg);
+                        nexuslab_linux_hook_send_reply(requestId, resultCode, msg, static_cast<uint32_t>(n));
+                        return nullptr;
+                    }
+                }
+                LogLine("[bridge] sso reply code=%d no rsp field", resultCode);
+                nexuslab_linux_hook_send_reply(requestId, resultCode, "", 0);
+                return nullptr;
+            }
+        }
+    }
     ReplyWithValue(env, requestId, value, 0);
     return nullptr;
 }
