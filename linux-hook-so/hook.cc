@@ -200,6 +200,11 @@ LoginSnapshot DetectLoginState() {
     return snap;
 }
 
+extern "C" int nexuslab_linux_hook_is_logged_in(void) {
+    LoginSnapshot snap = DetectLoginState();
+    return snap.loggedIn ? 1 : 0;
+}
+
 void ReplyLoginState(int fd, uint32_t requestId) {
     LoginSnapshot snap = DetectLoginState();
     size_t textLength = snap.loggedIn ? std::strlen(snap.text) : 0;

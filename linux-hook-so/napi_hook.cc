@@ -20,6 +20,7 @@ extern "C" int nexuslab_linux_hook_start_dynamic(const char* runtimeDir);
 extern "C" {
 int nexuslab_linux_hook_take_send(char* cmdBuf, size_t cmdCap, void* bodyBuf, size_t bodyCap, uint32_t* requestId, uint32_t* flags, size_t* bodyLenOut, int timeoutMs);
 int nexuslab_linux_hook_send_reply(uint32_t requestId, int32_t status, const void* body, uint32_t bodyLen);
+int nexuslab_linux_hook_is_logged_in(void);
 }
 #include <cstdarg>
 #include <fcntl.h>
@@ -1163,6 +1164,13 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
     }
     if (arity >= 3) {
         callArgs[callArgc++] = undefined;
+    }
+    if (nexuslab_linux_hook_is_logged_in() == 0) {
+        const char* m = "not logged in: wait until QQ completes login";
+        LogLine("[bridge] %s", m);
+        nexuslab_linux_hook_send_reply(req->requestId, -3, m, static_cast<uint32_t>(strlen(m)));
+        delete req;
+        return;
     }
     napi_value result = nullptr;
     const int rc = g_api.callFunction(env, callOwner != nullptr ? callOwner : exports, target, callArgc, callArgs, &result);
