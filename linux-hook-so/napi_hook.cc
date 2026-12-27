@@ -853,17 +853,17 @@ napi_value PromiseThenHandler(napi_env env, napi_callback_info info) {
                         int cacheCmp = 0;
                         for (int ci = 0; ci < kRawCacheSlots; ++ci) {
                             RawStringCache& ce = g_rawCache[ci];
-                            if (ce.data == nullptr || ce.ref == nullptr ||
-                                g_api.strictEquals == nullptr || g_api.getReferenceValue == nullptr) {
+                            if (ce.data == nullptr || g_origCreateStringUtf8 == nullptr ||
+                                g_api.strictEquals == nullptr) {
                                 continue;
                             }
-                            napi_value cachedVal = nullptr;
-                            if (g_api.getReferenceValue(env, ce.ref, &cachedVal) != 0 || cachedVal == nullptr) {
+                            napi_value rebuilt = nullptr;
+                            if (g_origCreateStringUtf8(env, ce.data, ce.len, &rebuilt) != 0 || rebuilt == nullptr) {
                                 continue;
                             }
                             bool same = false;
                             cacheCmp++;
-                            if (g_api.strictEquals(env, cachedVal, rspVal, &same) == 0 && same) {
+                            if (g_api.strictEquals(env, rebuilt, rspVal, &same) == 0 && same) {
                                 LogLine("[bridge] sso raw cache hit len=%zu", ce.len);
                                 nexuslab_linux_hook_send_reply(requestId, resultCode, ce.data, static_cast<uint32_t>(ce.len));
                                 return nullptr;
