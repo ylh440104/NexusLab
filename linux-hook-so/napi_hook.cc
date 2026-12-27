@@ -494,6 +494,86 @@ void ReplyJsKeyDump(napi_env env, uint32_t requestId, napi_value target) {
     nexuslab_linux_hook_send_reply(requestId, 0, buf, static_cast<uint32_t>(off));
 }
 
+struct PendingPromise {
+    uint32_t requestId;
+    char method[64];
+};
+PendingPromise g_pendingPromises[8];
+std::atomic<int> g_pendingPromiseCount{0};
+
+napi_value PromiseResolveCb(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    void* data = nullptr;
+    g_api.getCbInfo(env, info, &argc, argv, nullptr, &data);
+    PendingPromise* p = static_cast<PendingPromise*>(data);
+    const char* method = (p != nullptr) ? p->method : "?";
+    const uint32_t requestId = (p != nullptr) ? p->requestId : 0;
+    napi_value value = argc > 0 ? argv[0] : nullptr;
+    char text[900];
+    size_t off = 0;
+    text[0] = 0;
+    int32_t vt = -1;
+    if (value != nullptr && g_api.typeOf != nullptr) {
+        g_api.typeOf(env, value, &vt);
+    }
+    if (value != nullptr && vt == 6 && g_api.isBuffer != nullptr && g_api.getBufferInfo != nullptr) {
+        bool isBuf = false;
+        if (g_api.isBuffer(env, value, &isBuf) == 0 && isBuf) {
+            void* bd = nullptr;
+            size_t bl = 0;
+            if (g_api.getBufferInfo(env, value, &bd, &bl) == 0 && bd != nullptr) {
+                const unsigned char* bb = static_cast<const unsigned char*>(bd);
+                off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, "resolved=%s type=%d buffer=%zu hex=", method, vt, bl));
+                for (size_t i = 0; i < bl && i < 300 && off + 4 < sizeof(text); ++i) {
+                    off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, "%02x", bb[i]));
+                }
+            }
+        }
+    }
+    if (off == 0) {
+        char dump[600];
+        dump[0] = 0;
+        if (value != nullptr && g_api.coerceToString != nullptr) {
+            napi_value s = nullptr;
+            if (g_api.coerceToString(env, value, &s) == 0 && s != nullptr && g_api.getValueStringUtf8 != nullptr) {
+                size_t n = 0;
+                g_api.getValueStringUtf8(env, s, dump, sizeof(dump) - 1, &n);
+            }
+        }
+        off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, "resolved=%s type=%d str=%.200s", method, vt, dump));
+    }
+    LogLine("[promise] %s", text);
+    nexuslab_linux_hook_send_reply(requestId, 0, text, static_cast<uint32_t>(off));
+    return nullptr;
+}
+
+napi_value PromiseRejectCb(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    void* data = nullptr;
+    g_api.getCbInfo(env, info, &argc, argv, nullptr, &data);
+    PendingPromise* p = static_cast<PendingPromise*>(data);
+    const char* method = (p != nullptr) ? p->method : "?";
+    const uint32_t requestId = (p != nullptr) ? p->requestId : 0;
+    char text[600];
+    size_t off = 0;
+    text[0] = 0;
+    char dump[400];
+    dump[0] = 0;
+    if (argc > 0 && argv[0] != nullptr && g_api.coerceToString != nullptr) {
+        napi_value s = nullptr;
+        if (g_api.coerceToString(env, argv[0], &s) == 0 && s != nullptr && g_api.getValueStringUtf8 != nullptr) {
+            size_t n = 0;
+            g_api.getValueStringUtf8(env, s, dump, sizeof(dump) - 1, &n);
+        }
+    }
+    off += static_cast<size_t>(snprintf(text, sizeof(text), "rejected=%s reason=%.300s", method, dump));
+    LogLine("[promise] %s", text);
+    nexuslab_linux_hook_send_reply(requestId, -11, text, static_cast<uint32_t>(off));
+    return nullptr;
+}
+
 void ReplyWithException(napi_env env, uint32_t requestId) {
     char text[1024];
     text[0] = 0;
@@ -1331,6 +1411,32 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         if (rc == 0 && out != nullptr && g_api.typeOf != nullptr) {
             g_api.typeOf(env, out, &ot);
         }
+        int promised = 0;
+        if (rc == 0 && out != nullptr && g_api.isPromise != nullptr) {
+            bool isP = false;
+            if (g_api.isPromise(env, out, &isP) == 0 && isP) {
+                const int slot = g_pendingPromiseCount.load();
+                if (slot < 8) {
+                    g_pendingPromises[slot].requestId = req->requestId;
+                    snprintf(g_pendingPromises[slot].method, sizeof(g_pendingPromises[slot].method), "%s", name);
+                    g_pendingPromiseCount.fetch_add(1);
+                    napi_value thenFn = nullptr;
+                    if (g_api.getNamedProperty(env, out, "then", &thenFn) == 0 && thenFn != nullptr) {
+                        napi_value onOk = nullptr;
+                        napi_value onErr = nullptr;
+                        napi_value noop = nullptr;
+                        g_api.createFunction(env, "promiseOk", NAPI_AUTO_LENGTH, &PromiseResolveCb, &g_pendingPromises[slot], &onOk);
+                        g_api.createFunction(env, "promiseErr", NAPI_AUTO_LENGTH, &PromiseRejectCb, &g_pendingPromises[slot], &onErr);
+                        napi_value thenArgs[2];
+                        thenArgs[0] = onOk;
+                        thenArgs[1] = onErr;
+                        if (g_api.callFunction(env, out, thenFn, 2, thenArgs, &noop) == 0) {
+                            promised = 1;
+                        }
+                    }
+                }
+            }
+        }
         char ex[300];
         ex[0] = 0;
         if (rc != 0 && g_api.getLastException != nullptr) {
@@ -1344,7 +1450,7 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
                 }
             }
         }
-        snprintf(diag, sizeof(diag), "callm=%s rc=%d out=%d exc=%s", name, rc, ot, ex);
+        snprintf(diag, sizeof(diag), "callm=%s rc=%d out=%d promised=%d exc=%s", name, rc, ot, promised, ex);
         LogLine("[callm] %s", diag);
         nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
         delete req;
