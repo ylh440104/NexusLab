@@ -44,7 +44,7 @@ constexpr uint32_t kPipeMagic = 0x31504851u;
 constexpr uint16_t kPipeVersion = 1;
 constexpr size_t kHeaderSize = 40;
 constexpr size_t kMaxCmd = 4096;
-constexpr size_t kMaxBody = 65536;
+constexpr size_t kMaxBody = 16u * 1024u * 1024u;
 constexpr const char* kBackendVersion = "nexuslab-linux-hook/2.0.0";
 
 struct PipeHeader {
