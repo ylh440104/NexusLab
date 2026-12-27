@@ -1033,6 +1033,33 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         delete req;
         return;
     }
+    if (strcmp(req->cmd, "__prop") == 0) {
+        char diag[400];
+        diag[0] = 0;
+        char name[128];
+        size_t copyLen = req->body.size() < sizeof(name) - 1 ? req->body.size() : sizeof(name) - 1;
+        memcpy(name, req->body.data(), copyLen);
+        name[copyLen] = 0;
+        napi_value sess = nullptr;
+        if (g_sessionRef == nullptr || g_api.getReferenceValue == nullptr ||
+            g_api.getReferenceValue(env, g_sessionRef, &sess) != 0 || sess == nullptr) {
+            const char* m = "no session";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        napi_value val = nullptr;
+        const int rc = g_api.getNamedProperty(env, sess, name, &val);
+        int32_t t = -1;
+        if (rc == 0 && val != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, val, &t);
+        }
+        snprintf(diag, sizeof(diag), "prop=%s rc=%d type=%d", name, rc, t);
+        LogLine("[prop] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
+        delete req;
+        return;
+    }
     if (strcmp(req->cmd, "__names") == 0) {
         char buf[6144];
         size_t off = 0;
