@@ -88,7 +88,7 @@ bool WriteAll(int fd, const void* buf, size_t len) {
 
 
 typedef void* (*DlsymFn)(void*, const char*);
-static DlsymFn g_realDlsym = nullptr;
+static DlsymFn g_realDlsymImpl = nullptr;
 
 static void DlsymLogWrite(const char* name) {
     if (name == nullptr) {
@@ -103,31 +103,21 @@ static void DlsymLogWrite(const char* name) {
     ::close(fd);
 }
 
-static void* HookedDlsym(void* handle, const char* name) {
-    DlsymLogWrite(name);
-    if (g_realDlsym == nullptr) {
-        return nullptr;
+extern "C" void* dlsym(void* handle, const char* name) {
+    if (g_realDlsymImpl == nullptr) {
+        void* p = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+        if (p == nullptr) {
+            p = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+        }
+        g_realDlsymImpl = reinterpret_cast<DlsymFn>(p);
     }
-    return g_realDlsym(handle, name);
-}
-
-__attribute__((constructor)) static void NexusLabHookDlsym() {
-    DlsymLogWrite("CTOR-enter");
-    if (g_realDlsym != nullptr) {
-        return;
+    if (name != nullptr) {
+        DlsymLogWrite(name);
     }
-    void* real = dlsym(RTLD_DEFAULT, "dlsym");
-    DlsymLogWrite(real != nullptr ? "CTOR-dlsym-ok" : "CTOR-dlsym-null");
-    if (real == nullptr) {
-        return;
+    if (g_realDlsymImpl != nullptr) {
+        return g_realDlsymImpl(handle, name);
     }
-    g_realDlsym = reinterpret_cast<DlsymFn>(real);
-    void* trampoline = nullptr;
-    const bool ok = nexuslab_inline::Install(real, reinterpret_cast<void*>(&HookedDlsym), &trampoline);
-    DlsymLogWrite(ok ? "CTOR-install-ok" : "CTOR-install-fail");
-    if (ok) {
-        g_realDlsym = reinterpret_cast<DlsymFn>(trampoline);
-    }
+    return nullptr;
 }
 
 __attribute__((constructor)) static void NexusLabIgnoreSigpipe() {
