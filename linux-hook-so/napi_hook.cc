@@ -504,6 +504,29 @@ static const char* LocateWrapperPath() {
 static const char* kCreateNTSym = "_ZN2nt7wrapper15INTSessionShell20CreateNTSessionShellERKNSt2Cr12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE";
 static const char* kCreateGProSym = "_ZN2nt7wrapper17IGProSessionShell22CreateGProSessionShellERKNSt2Cr12basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEE";
 static const char* kSendPacketSym = "_ZN3MSF6MSFSDK10sendPacketENSt2Cr10unique_ptrINS_10MSFRequestENS1_14default_deleteIS3_EEEE";
+static void* g_fnCreateNT = nullptr;
+static void* g_fnCreateGPro = nullptr;
+static void* g_fnSendPacket = nullptr;
+
+
+struct CrShortString {
+    union {
+        struct { unsigned char size; char data[23]; } s;
+        struct { void* p; size_t n; size_t c; } l;
+    };
+};
+
+static void InitCrString(CrShortString& cs, const char* text) {
+    const size_t n = strlen(text);
+    if (n > 22) {
+        cs.l.p = const_cast<char*>(text);
+        cs.l.n = n;
+        cs.l.c = n | 1;
+    } else {
+        cs.s.size = static_cast<unsigned char>(n << 1);
+        memcpy(cs.s.data, text, n);
+    }
+}
 
 napi_ref_t g_exportsRef = nullptr;
 
@@ -905,11 +928,43 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         }
         if (handle != nullptr) {
             void* s1 = dlsym(handle, kCreateNTSym);
+            g_fnCreateNT = s1; g_fnCreateGPro = dlsym(handle, kCreateGProSym); g_fnSendPacket = dlsym(handle, kSendPacketSym);
             void* s2 = dlsym(handle, kCreateGProSym);
             void* s3 = dlsym(handle, kSendPacketSym);
             off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "createNT=%p createGPro=%p sendPacket=%p|", s1, s2, s3));
         }
         LogLine("[nat] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__nts") == 0) {
+        char diag[1024];
+        size_t off = 0;
+        diag[0] = 0;
+        if (g_fnCreateNT == nullptr) {
+            const char* m = "no createNT ptr";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        CrShortString cs;
+        memset(&cs, 0, sizeof(cs));
+        InitCrString(cs, "nt_1");
+        typedef void* (*CreateFn)(const void*);
+        CreateFn fn = reinterpret_cast<CreateFn>(g_fnCreateNT);
+        void* shell = fn(&cs);
+        off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "shell=%p|", shell));
+        if (shell != nullptr) {
+            void** vt = *reinterpret_cast<void***>(shell);
+            off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "vt=%p|", reinterpret_cast<void*>(vt)));
+            if (vt != nullptr) {
+                for (int i = 0; i < 8; ++i) {
+                    off += static_cast<size_t>(snprintf(diag + off, sizeof(diag) - off - 1, "v%d=%p ", i, vt[i]));
+                }
+            }
+        }
+        LogLine("[nts] %s", diag);
         nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
         delete req;
         return;
