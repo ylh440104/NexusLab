@@ -87,6 +87,8 @@ typedef void (*ThrowErrorFn)(napi_env, const char*, const char*);
 typedef int (*IsPromiseFn)(napi_env, napi_value, bool*);
 typedef int (*GetLastExceptionFn)(napi_env, napi_value*);
 typedef int (*CoerceToStringFn)(napi_env, napi_value, napi_value*);
+typedef int (*StrictEqualsFn)(napi_env, napi_value, napi_value, bool*);
+typedef int (*DeleteReferenceFn)(napi_env, napi_ref_t);
 typedef int (*GetUndefinedFn)(napi_env, napi_value*);
 typedef struct {
     const char* utf8name;
@@ -148,6 +150,8 @@ struct NapiApi {
     GetValueBoolFn getValueBool = nullptr;
     GetLastExceptionFn getLastException = nullptr;
     CoerceToStringFn coerceToString = nullptr;
+    StrictEqualsFn strictEquals = nullptr;
+    DeleteReferenceFn deleteReference = nullptr;
     IsPromiseFn isPromise = nullptr;
     OpenHandleScopeFn openHandleScope = nullptr;
     CloseHandleScopeFn closeHandleScope = nullptr;
@@ -216,6 +220,8 @@ bool LoadNapiApi() {
     NEXUS_BIND(getValueDoubleFn, "napi_get_value_double")
     NEXUS_BIND(getLastException, "napi_get_and_clear_last_exception")
     NEXUS_BIND(coerceToString, "napi_coerce_to_string")
+    g_api.strictEquals = reinterpret_cast<decltype(g_api.strictEquals)>(ResolveSymbol("napi_strict_equals"));
+    g_api.deleteReference = reinterpret_cast<decltype(g_api.deleteReference)>(ResolveSymbol("napi_delete_reference"));
     NEXUS_BIND(isPromise, "napi_is_promise")
     NEXUS_BIND(unwrap, "napi_unwrap")
     NEXUS_BIND(openHandleScope, "napi_open_handle_scope")
@@ -234,9 +240,38 @@ CreateFunctionFn g_origCreateFunction = nullptr;
 CreateStringUtf8Fn g_origCreateStringUtf8 = nullptr;
 char g_bigString[400000];
 std::atomic<size_t> g_bigStringLen{0};
+constexpr int kRawCacheSlots = 4;
+struct RawStringCache { char* data; size_t len; napi_ref_t ref; };
+static RawStringCache g_rawCache[kRawCacheSlots] = {};
+static std::atomic<int> g_rawCacheNext{0};
 int HookedCreateStringUtf8(napi_env env, const char* str, size_t length, napi_value* result) {
     if (g_origCreateStringUtf8 == nullptr) {
         return 1;
+    }
+    const int rc = g_origCreateStringUtf8(env, str, length, result);
+    if (rc == 0 && str != nullptr && result != nullptr && *result != nullptr &&
+        g_api.createReference != nullptr &&
+        length >= 128 && length <= 512u * 1024u &&
+        static_cast<unsigned char>(str[0]) == 0x08) {
+        const int slot = g_rawCacheNext.fetch_add(1) % kRawCacheSlots;
+        RawStringCache& e = g_rawCache[slot];
+        char* copy = static_cast<char*>(malloc(length));
+        if (copy != nullptr) {
+            memcpy(copy, str, length);
+            if (e.data != nullptr) {
+                free(e.data);
+            }
+            if (e.ref != nullptr && g_api.deleteReference != nullptr) {
+                g_api.deleteReference(env, e.ref);
+            }
+            e.data = copy;
+            e.len = length;
+            e.ref = nullptr;
+            napi_ref_t ref = nullptr;
+            if (g_api.createReference(env, *result, 1, &ref) == 0) {
+                e.ref = ref;
+            }
+        }
     }
     if (str != nullptr && length >= 4096 && length <= sizeof(g_bigString)) {
         memcpy(g_bigString, str, length);
@@ -249,7 +284,7 @@ int HookedCreateStringUtf8(napi_env env, const char* str, size_t length, napi_va
         }
         LogLine("[bigstr] len=%zu hex=%.48s", length, hex);
     }
-    return g_origCreateStringUtf8(env, str, length, result);
+    return rc;
 }
 std::atomic<int> g_hookedCount{0};
 std::mutex g_nameMutex;
@@ -809,6 +844,23 @@ napi_value PromiseThenHandler(napi_env env, napi_callback_info info) {
                     int32_t st = -1;
                     g_api.typeOf(env, rspVal, &st);
                     if (st == 4 && g_api.getValueStringLatin1 != nullptr) {
+                        for (int ci = 0; ci < kRawCacheSlots; ++ci) {
+                            RawStringCache& ce = g_rawCache[ci];
+                            if (ce.data == nullptr || ce.ref == nullptr ||
+                                g_api.strictEquals == nullptr || g_api.getReferenceValue == nullptr) {
+                                continue;
+                            }
+                            napi_value cachedVal = nullptr;
+                            if (g_api.getReferenceValue(env, ce.ref, &cachedVal) != 0 || cachedVal == nullptr) {
+                                continue;
+                            }
+                            bool same = false;
+                            if (g_api.strictEquals(env, cachedVal, rspVal, &same) == 0 && same) {
+                                LogLine("[bridge] sso raw cache hit len=%zu", ce.len);
+                                nexuslab_linux_hook_send_reply(requestId, resultCode, ce.data, static_cast<uint32_t>(ce.len));
+                                return nullptr;
+                            }
+                        }
                         const size_t bigLen = g_bigStringLen.load();
                         if (bigLen >= 4096) {
                             g_bigStringLen.store(0);
