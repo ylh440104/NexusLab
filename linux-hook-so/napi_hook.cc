@@ -428,6 +428,54 @@ void ReplyObjectDeep(napi_env env, uint32_t requestId, napi_value root) {
     nexuslab_linux_hook_send_reply(requestId, 0, buf, static_cast<uint32_t>(off));
 }
 
+napi_value ArgsProbeCb(napi_env env, napi_callback_info info) {
+    size_t argc = 8;
+    napi_value argv[8];
+    void* data = nullptr;
+    g_api.getCbInfo(env, info, &argc, argv, nullptr, &data);
+    char text[900];
+    size_t off = 0;
+    text[0] = 0;
+    off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, "cbcalled argc=%zu|", argc));
+    for (size_t i = 0; i < argc && i < 6; ++i) {
+        int32_t t = -1;
+        if (g_api.typeOf != nullptr && argv[i] != nullptr) {
+            g_api.typeOf(env, argv[i], &t);
+        }
+        if (t == 4 && g_api.getValueStringUtf8 != nullptr) {
+            char s[120];
+            s[0] = 0;
+            size_t n = 0;
+            g_api.getValueStringUtf8(env, argv[i], s, sizeof(s) - 1, &n);
+            off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, " [%zu]str=%.60s", i, s));
+        } else if (t == 6 && g_api.isBuffer != nullptr && g_api.getBufferInfo != nullptr) {
+            bool ib = false;
+            g_api.isBuffer(env, argv[i], &ib);
+            if (ib) {
+                void* bd = nullptr;
+                size_t bl = 0;
+                if (g_api.getBufferInfo(env, argv[i], &bd, &bl) == 0 && bd != nullptr) {
+                    const unsigned char* bb = static_cast<const unsigned char*>(bd);
+                    off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, " [%zu]buf=%zu hex=", i, bl));
+                    for (size_t k = 0; k < bl && k < 32 && off + 4 < sizeof(text); ++k) {
+                        off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, "%02x", bb[k]));
+                    }
+                }
+            } else {
+                off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, " [%zu]obj", i));
+            }
+        } else if (t == 3 && g_api.getValueInt32 != nullptr) {
+            int32_t iv = 0;
+            g_api.getValueInt32(env, argv[i], &iv);
+            off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, " [%zu]num=%d", i, iv));
+        } else {
+            off += static_cast<size_t>(snprintf(text + off, sizeof(text) - off, " [%zu]t%d", i, t));
+        }
+    }
+    LogLine("[cb] %s", text);
+    return nullptr;
+}
+
 void ReplyJsKeyDump(napi_env env, uint32_t requestId, napi_value target) {
     static char buf[8192];
     size_t off = 0;
@@ -1655,6 +1703,111 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         }
         snprintf(diag, sizeof(diag), "callsvc=%s shape=%d rc=%d out=%d promised=%d exc=%s", raw, shape, rc, ot, promised, ex);
         LogLine("[callsvc] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
+        delete req;
+        return;
+    }
+    if (strcmp(req->cmd, "__callsext") == 0) {
+        char diag[1200];
+        diag[0] = 0;
+        char raw[200];
+        size_t copyLen = req->body.size() < sizeof(raw) - 1 ? req->body.size() : sizeof(raw) - 1;
+        memcpy(raw, req->body.data(), copyLen);
+        raw[copyLen] = 0;
+        char* bar = strchr(raw, '|');
+        const char* spec = "";
+        if (bar != nullptr) {
+            *bar = 0;
+            spec = bar + 1;
+        }
+        napi_value svc = nullptr;
+        napi_value gm = nullptr;
+        napi_value owner = nullptr;
+        if (g_svcRef != nullptr && g_api.getReferenceValue != nullptr &&
+            g_api.getReferenceValue(env, g_svcRef, &svc) == 0 && svc != nullptr) {
+            owner = svc;
+        } else if (g_msgRef != nullptr && g_api.getReferenceValue != nullptr &&
+                   g_api.getReferenceValue(env, g_msgRef, &gm) == 0 && gm != nullptr) {
+            owner = gm;
+        }
+        if (owner == nullptr) {
+            const char* m = "no service";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        napi_value fn = nullptr;
+        int32_t ft = -1;
+        if (g_api.getNamedProperty(env, owner, raw, &fn) != 0 || fn == nullptr) {
+            snprintf(diag, sizeof(diag), "callsext=%s nofn", raw);
+            nexuslab_linux_hook_send_reply(req->requestId, -2, diag, static_cast<uint32_t>(strlen(diag)));
+            delete req;
+            return;
+        }
+        if (g_api.typeOf != nullptr) {
+            g_api.typeOf(env, fn, &ft);
+        }
+        if (ft != 7) {
+            snprintf(diag, sizeof(diag), "callsext=%s type=%d", raw, ft);
+            nexuslab_linux_hook_send_reply(req->requestId, -3, diag, static_cast<uint32_t>(strlen(diag)));
+            delete req;
+            return;
+        }
+        napi_value argv[6];
+        size_t argc = 0;
+        for (const char* p = spec; *p != 0 && argc < 6; ++p) {
+            if (*p == ',') {
+                continue;
+            }
+            if (*p == 's') {
+                napi_value v = nullptr;
+                g_api.createStringUtf8(env, "OidbSvcTrpcTcp.0x9154_1", NAPI_AUTO_LENGTH, &v);
+                argv[argc++] = v;
+            } else if (*p == 'b') {
+                napi_value v = nullptr;
+                g_api.createBufferCopy(env, 2, "\x08\x01", nullptr, &v);
+                argv[argc++] = v;
+            } else if (*p == 'i') {
+                napi_value v = nullptr;
+                g_api.createInt32(env, 0, &v);
+                argv[argc++] = v;
+            } else if (*p == 'f') {
+                napi_value v = nullptr;
+                g_api.createFunction(env, "argsProbe", NAPI_AUTO_LENGTH, &ArgsProbeCb, nullptr, &v);
+                argv[argc++] = v;
+            } else if (*p == 'u') {
+                napi_value v = nullptr;
+                if (g_api.getUndefined != nullptr) {
+                    g_api.getUndefined(env, &v);
+                }
+                argv[argc++] = v;
+            } else if (*p == 'o') {
+                napi_value v = nullptr;
+                g_api.createObject(env, &v);
+                argv[argc++] = v;
+            }
+        }
+        napi_value out = nullptr;
+        const int rc = g_api.callFunction(env, owner, fn, argc, argc > 0 ? argv : nullptr, &out);
+        int32_t ot = -1;
+        if (rc == 0 && out != nullptr && g_api.typeOf != nullptr) {
+            g_api.typeOf(env, out, &ot);
+        }
+        char ex[300];
+        ex[0] = 0;
+        if (rc != 0 && g_api.getLastException != nullptr) {
+            napi_value exc = nullptr;
+            if (g_api.getLastException(env, &exc) == 0 && exc != nullptr) {
+                napi_value es = nullptr;
+                if (g_api.coerceToString != nullptr && g_api.coerceToString(env, exc, &es) == 0 && es != nullptr &&
+                    g_api.getValueStringUtf8 != nullptr) {
+                    size_t exLen = 0;
+                    g_api.getValueStringUtf8(env, es, ex, sizeof(ex) - 1, &exLen);
+                }
+            }
+        }
+        snprintf(diag, sizeof(diag), "callsext=%s spec=%s argc=%zu rc=%d out=%d exc=%s", raw, spec, argc, rc, ot, ex);
+        LogLine("[callsext] %s", diag);
         nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
         delete req;
         return;
