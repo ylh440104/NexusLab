@@ -251,8 +251,7 @@ int HookedCreateStringUtf8(napi_env env, const char* str, size_t length, napi_va
     const int rc = g_origCreateStringUtf8(env, str, length, result);
     if (rc == 0 && str != nullptr && result != nullptr && *result != nullptr &&
         g_api.createReference != nullptr &&
-        length >= 128 && length <= 512u * 1024u &&
-        static_cast<unsigned char>(str[0]) == 0x08) {
+        length >= 16 && length <= 512u * 1024u) {
         const int slot = g_rawCacheNext.fetch_add(1) % kRawCacheSlots;
         RawStringCache& e = g_rawCache[slot];
         char* copy = static_cast<char*>(malloc(length));
@@ -875,32 +874,6 @@ napi_value PromiseThenHandler(napi_env env, napi_callback_info info) {
                                 LogLine("[cache] cmp=%d strict=%s", cacheCmp,
                                         g_api.strictEquals != nullptr ? "yes" : "no");
                             }
-                        }
-                        const size_t bigLen = g_bigStringLen.load();
-                        if (bigLen >= 4096) {
-                            g_bigStringLen.store(0);
-                            char tailhex[70];
-                            tailhex[0] = 0;
-                            size_t th = 0;
-                            for (size_t i = bigLen > 32 ? bigLen - 32 : 0; i < bigLen && th + 3 < sizeof(tailhex); ++i) {
-                                th += static_cast<size_t>(snprintf(tailhex + th, sizeof(tailhex) - th, "%02x", static_cast<unsigned char>(g_bigString[i])));
-                            }
-                            LogLine("[bridge] sso raw capture len=%zu head=%02x%02x%02x%02x tail=%.64s",
-                                    bigLen,
-                                    static_cast<unsigned char>(g_bigString[0]),
-                                    static_cast<unsigned char>(g_bigString[1]),
-                                    static_cast<unsigned char>(g_bigString[2]),
-                                    static_cast<unsigned char>(g_bigString[3]),
-                                    tailhex);
-                            {
-                                const int dfd = ::open("/tmp/sso_capture.bin", O_CREAT | O_WRONLY | O_TRUNC, 0644);
-                                if (dfd >= 0) {
-                                    ::write(dfd, g_bigString, bigLen);
-                                    ::close(dfd);
-                                }
-                            }
-                            nexuslab_linux_hook_send_reply(requestId, resultCode, g_bigString, static_cast<uint32_t>(bigLen));
-                            return nullptr;
                         }
                         size_t need = 0;
                         g_api.getValueStringLatin1(env, rspVal, nullptr, 0, &need);
