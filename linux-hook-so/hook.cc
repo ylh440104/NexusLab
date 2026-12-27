@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <dlfcn.h>
 #include <string>
 #include <vector>
 #include <deque>
@@ -22,6 +23,7 @@
 #include <poll.h>
 #include <errno.h>
 #include "napi_hook.h"
+#include "inline_hook.h"
 extern "C" {
 int nexuslab_napi_bridge_available();
 int nexuslab_napi_bridge_post(uint32_t requestId, const char* cmd, const void* body, uint32_t bodyLen);
@@ -82,6 +84,46 @@ bool WriteAll(int fd, const void* buf, size_t len) {
         done += static_cast<size_t>(n);
     }
     return true;
+}
+
+
+typedef void* (*DlsymFn)(void*, const char*);
+static DlsymFn g_realDlsym = nullptr;
+
+static void DlsymLogWrite(const char* name) {
+    if (name == nullptr) {
+        return;
+    }
+    const int fd = ::open("/tmp/nexuslab-dlsym.log", O_CREAT | O_WRONLY | O_APPEND, 0644);
+    if (fd < 0) {
+        return;
+    }
+    ::write(fd, name, std::strlen(name));
+    ::write(fd, "\n", 1);
+    ::close(fd);
+}
+
+static void* HookedDlsym(void* handle, const char* name) {
+    DlsymLogWrite(name);
+    if (g_realDlsym == nullptr) {
+        return nullptr;
+    }
+    return g_realDlsym(handle, name);
+}
+
+__attribute__((constructor)) static void NexusLabHookDlsym() {
+    if (g_realDlsym != nullptr) {
+        return;
+    }
+    void* real = dlsym(RTLD_DEFAULT, "dlsym");
+    if (real == nullptr) {
+        return;
+    }
+    g_realDlsym = reinterpret_cast<DlsymFn>(real);
+    void* trampoline = nullptr;
+    if (nexuslab_inline::Install(real, reinterpret_cast<void*>(&HookedDlsym), &trampoline)) {
+        g_realDlsym = reinterpret_cast<DlsymFn>(trampoline);
+    }
 }
 
 __attribute__((constructor)) static void NexusLabIgnoreSigpipe() {
