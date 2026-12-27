@@ -1329,6 +1329,11 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
     if (req == nullptr) {
         return;
     }
+    static std::atomic<int> g_convRetry{0};
+    if (g_origValueToStdString == nullptr && g_convRetry.load() < 40) {
+        g_convRetry.fetch_add(1);
+        TryInstallBufferConversionHook();
+    }
     LogLine("[bridge] dispatch cmd=%s reqId=%u", req->cmd, req->requestId);
     if (g_api.getReferenceValue == nullptr || g_api.callFunction == nullptr) {
         LogLine("[bridge] api missing");
