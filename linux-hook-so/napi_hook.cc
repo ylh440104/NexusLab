@@ -1014,6 +1014,25 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
         delete req;
         return;
     }
+    if (strcmp(req->cmd, "__sl") == 0) {
+        char diag[300];
+        diag[0] = 0;
+        void* pp = dlsym(RTLD_DEFAULT, "snowluma_linux_hook_start_dynamic");
+        if (pp == nullptr) {
+            const char* m = "no snowluma sym";
+            nexuslab_linux_hook_send_reply(req->requestId, -1, m, static_cast<uint32_t>(strlen(m)));
+            delete req;
+            return;
+        }
+        typedef int (*SlStartFn)();
+        SlStartFn fn = reinterpret_cast<SlStartFn>(pp);
+        const int slrc = fn();
+        snprintf(diag, sizeof(diag), "slstart rc=%d", slrc);
+        LogLine("[sl] %s", diag);
+        nexuslab_linux_hook_send_reply(req->requestId, 0, diag, static_cast<uint32_t>(strlen(diag)));
+        delete req;
+        return;
+    }
     if (strcmp(req->cmd, "__names") == 0) {
         char buf[6144];
         size_t off = 0;
