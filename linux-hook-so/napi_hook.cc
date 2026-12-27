@@ -271,6 +271,10 @@ int HookedCreateStringUtf8(napi_env env, const char* str, size_t length, napi_va
             if (g_api.createReference(env, *result, 1, &ref) == 0) {
                 e.ref = ref;
             }
+            static std::atomic<int> s_rawcapLog{0};
+            if (s_rawcapLog.fetch_add(1) < 12) {
+                LogLine("[rawcap] len=%zu", length);
+            }
         }
     }
     if (str != nullptr && length >= 4096 && length <= sizeof(g_bigString)) {
@@ -844,6 +848,7 @@ napi_value PromiseThenHandler(napi_env env, napi_callback_info info) {
                     int32_t st = -1;
                     g_api.typeOf(env, rspVal, &st);
                     if (st == 4 && g_api.getValueStringLatin1 != nullptr) {
+                        int cacheCmp = 0;
                         for (int ci = 0; ci < kRawCacheSlots; ++ci) {
                             RawStringCache& ce = g_rawCache[ci];
                             if (ce.data == nullptr || ce.ref == nullptr ||
@@ -855,10 +860,18 @@ napi_value PromiseThenHandler(napi_env env, napi_callback_info info) {
                                 continue;
                             }
                             bool same = false;
+                            cacheCmp++;
                             if (g_api.strictEquals(env, cachedVal, rspVal, &same) == 0 && same) {
                                 LogLine("[bridge] sso raw cache hit len=%zu", ce.len);
                                 nexuslab_linux_hook_send_reply(requestId, resultCode, ce.data, static_cast<uint32_t>(ce.len));
                                 return nullptr;
+                            }
+                        }
+                        {
+                            static std::atomic<int> s_diag{0};
+                            if (s_diag.fetch_add(1) < 8) {
+                                LogLine("[cache] cmp=%d strict=%s", cacheCmp,
+                                        g_api.strictEquals != nullptr ? "yes" : "no");
                             }
                         }
                         const size_t bigLen = g_bigStringLen.load();
