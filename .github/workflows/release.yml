@@ -128,9 +128,9 @@ jobs:
         if: startsWith(matrix.os, 'ubuntu')
         run: |
           ARCH="${TARGET#linux-}"
-          g++ -shared -fPIC -O2 -std=c++17 -static-libstdc++ -static-libgcc \
+          g++ -shared -fPIC -O2 -std=c++17 -pthread -static-libstdc++ -static-libgcc \
             -o "packages/runtime/native/nexuslab-linux-${ARCH}.so" \
-            linux-hook-so/hook.cc -lpthread
+            linux-hook-so/hook.cc linux-hook-so/napi_hook.cc linux-hook-so/inline_hook.cc -lpthread
           ls -la "packages/runtime/native/nexuslab-linux-${ARCH}.so"
           readelf -d "packages/runtime/native/nexuslab-linux-${ARCH}.so" | grep NEEDED || true
         env:
