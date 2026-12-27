@@ -268,12 +268,14 @@ int HookedCreateStringUtf8(napi_env env, const char* str, size_t length, napi_va
             e.len = length;
             e.ref = nullptr;
             napi_ref_t ref = nullptr;
+            int refRc = -1;
             if (g_api.createReference(env, *result, 1, &ref) == 0) {
                 e.ref = ref;
+                refRc = 0;
             }
             static std::atomic<int> s_rawcapLog{0};
             if (s_rawcapLog.fetch_add(1) < 12) {
-                LogLine("[rawcap] len=%zu", length);
+                LogLine("[rawcap] len=%zu refrc=%d", length, refRc);
             }
         }
     }
