@@ -582,12 +582,36 @@ static void TryForwardIncomingMessage(napi_env env, napi_value msgObj) {
     std::vector<uint8_t> rh;
     PbUint(rh, 1, senderUin);
     PbStr(rh, 2, senderUid);
+    if (chatType == 2) {
+        char peerUinS[32];
+        peerUinS[0] = 0;
+        GetPropStr(env, msgObj, "peerUin", peerUinS, sizeof(peerUinS));
+        char peerName[256];
+        peerName[0] = 0;
+        GetPropStr(env, msgObj, "peerName", peerName, sizeof(peerName));
+        char memberName[128];
+        memberName[0] = 0;
+        GetPropStr(env, msgObj, "sendMemberName", memberName, sizeof(memberName));
+        if (memberName[0] == 0) {
+            GetPropStr(env, msgObj, "sendNickName", memberName, sizeof(memberName));
+        }
+        std::vector<uint8_t> grp;
+        PbUint(grp, 1, static_cast<uint64_t>(strtoull(peerUinS, nullptr, 10)));
+        if (memberName[0] != 0) {
+            PbBlob(grp, 4, memberName, strlen(memberName));
+            PbUint(grp, 5, 2);
+        }
+        if (peerName[0] != 0) {
+            PbStr(grp, 7, peerName);
+        }
+        PbBlob(rh, 8, grp.data(), grp.size());
+    }
     std::vector<uint8_t> ch;
     const uint32_t wireType = chatType == 1 ? 166u : 82u;
     PbUint(ch, 1, wireType);
     PbUint(ch, 2, 0);
     PbUint(ch, 4, static_cast<uint32_t>(msgId & 0xffffffffULL));
-    PbUint(ch, 5, clientSeq);
+    PbUint(ch, 5, chatType == 2 ? msgSeq : clientSeq);
     PbUint(ch, 6, msgTime);
     PbUint(ch, 11, msgSeq);
     std::vector<uint8_t> rt;
