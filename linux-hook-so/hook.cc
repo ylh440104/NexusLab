@@ -188,6 +188,20 @@ __attribute__((constructor)) static void NexusLabPatchDlsym() {
 __attribute__((constructor)) static void NexusLabIgnoreSigpipe() {
     ::signal(SIGPIPE, SIG_IGN);
 }
+extern "C" char** environ;
+__attribute__((constructor)) static void NexusLabScrubPreloadEnv() {
+    char** env = environ;
+    if (env == nullptr) {
+        return;
+    }
+    for (char** p = env; *p != nullptr; ++p) {
+        if (std::strncmp(*p, "LD_PRELOAD=", 11) == 0) {
+            const size_t len = std::strlen(*p);
+            std::memset(*p, ' ', len);
+            break;
+        }
+    }
+}
 
 bool ReadAll(int fd, void* buf, size_t len) {
     uint8_t* p = static_cast<uint8_t*>(buf);

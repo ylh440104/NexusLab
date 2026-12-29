@@ -1571,8 +1571,64 @@ static void* HookedValueToStdString(void* out, napi_env env, napi_value value) {
     }
     return g_origValueToStdString(out, env, value);
 }
+typedef int (*CreateStringLatin1Fn)(napi_env, const char*, size_t, napi_value*);
+typedef int (*GetValueStringLatin1Fn)(napi_env, napi_value, char*, size_t, size_t*);
+static CreateStringLatin1Fn g_createStringLatin1 = nullptr;
+static GetValueStringLatin1Fn g_getValueStringLatin1 = nullptr;
+static CoerceToStringFn g_origCoerceToString = nullptr;
+static GetValueStringUtf8Fn g_origGetValueStringUtf8 = nullptr;
+static thread_local napi_value g_latin1StringValue = nullptr;
+static int HookedCoerceToString(napi_env env, napi_value value, napi_value* result) {
+    if (value != nullptr && result != nullptr && g_api.isBuffer != nullptr && g_api.getBufferInfo != nullptr &&
+        g_createStringLatin1 != nullptr) {
+        bool isBuf = false;
+        if (g_api.isBuffer(env, value, &isBuf) == 0 && isBuf) {
+            void* data = nullptr;
+            size_t len = 0;
+            if (g_api.getBufferInfo(env, value, &data, &len) == 0) {
+                napi_value str = nullptr;
+                const char* bytes = (len > 0 && data != nullptr) ? static_cast<const char*>(data) : "";
+                if (g_createStringLatin1(env, bytes, len, &str) == 0 && str != nullptr) {
+                    *result = str;
+                    g_latin1StringValue = str;
+                    static std::atomic<int> s_coerceLog{0};
+                    if (s_coerceLog.fetch_add(1) < 8) {
+                        LogLine("[got] coerce buffer->latin1 len=%zu", len);
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
+    if (g_origCoerceToString == nullptr) {
+        return 1;
+    }
+    return g_origCoerceToString(env, value, result);
+}
+static int HookedGetValueStringUtf8(napi_env env, napi_value value, char* buf, size_t bufsize, size_t* result) {
+    if (value != nullptr && value == g_latin1StringValue && g_getValueStringLatin1 != nullptr) {
+        return g_getValueStringLatin1(env, value, buf, bufsize, result);
+    }
+    if (g_origGetValueStringUtf8 == nullptr) {
+        return 1;
+    }
+    return g_origGetValueStringUtf8(env, value, buf, bufsize, result);
+}
+static std::atomic<bool> g_convBusy{false};
+struct ConvBusyGuard {
+    bool held = false;
+    ~ConvBusyGuard() {
+        if (held) {
+            g_convBusy.store(false);
+        }
+    }
+};
 static void TryInstallBufferConversionHook() {
     if (g_origValueToStdString != nullptr || g_api.coerceToString == nullptr) return;
+    bool expected = false;
+    if (!g_convBusy.compare_exchange_strong(expected, true)) return;
+    ConvBusyGuard convGuard;
+    convGuard.held = true;
     g_wrapSegCount = 0;
     dl_iterate_phdr(CollectWrapperSegsCb, nullptr);
     if (g_wrapSegCount == 0) {
@@ -1878,11 +1934,6 @@ void BridgeCallJs(napi_env env, napi_value jsCb, void* context, void* data) {
     SendBridgeRequest* req = static_cast<SendBridgeRequest*>(data);
     if (req == nullptr) {
         return;
-    }
-    static std::atomic<int> g_convRetry{0};
-    if (g_origValueToStdString == nullptr && g_convRetry.load() < 40) {
-        g_convRetry.fetch_add(1);
-        TryInstallBufferConversionHook();
     }
     LogLine("[bridge] dispatch cmd=%s reqId=%u", req->cmd, req->requestId);
     if (g_api.getReferenceValue == nullptr || g_api.callFunction == nullptr) {
@@ -3772,6 +3823,13 @@ int HookedDefineProperties(napi_env env, napi_value object, size_t count,
     if (g_origDefineProperties == nullptr) {
         return 1;
     }
+    {
+        static std::atomic<int> s_defLog{0};
+        if (s_defLog.fetch_add(1) < 20) {
+            LogLine("[defprops] enter count=%zu orig=%p", count,
+                    reinterpret_cast<void*>(g_origDefineProperties));
+        }
+    }
     if (count >= 1 && count < 512 && descriptors != nullptr) {
         const char* first = descriptors[0].utf8name;
         LogLine("[napi-hook] batch count=%zu first=%s",
@@ -3830,6 +3888,12 @@ int HookedCreateFunction(napi_env env, const char* utf8name, size_t length,
     if (g_origCreateFunction == nullptr) {
         return 1;
     }
+    {
+        static std::atomic<int> s_cfLog{0};
+        if (s_cfLog.fetch_add(1) < 20) {
+            LogLine("[createfn] enter name=%.60s len=%zu", utf8name != nullptr ? utf8name : "(null)", length);
+        }
+    }
     if (utf8name != nullptr && IsInterestingName(utf8name, length)) {
         std::lock_guard<std::mutex> guard(g_nameMutex);
         CapturedTarget target;
@@ -3843,9 +3907,193 @@ int HookedCreateFunction(napi_env env, const char* utf8name, size_t length,
     }
     return g_origCreateFunction(env, utf8name, length, callback, data, result);
 }
+static void* (*g_realDlsymForModules)(void*, const char*) = nullptr;
+static void* HookedModuleDlsym(void* handle, const char* name) {
+    if (name != nullptr) {
+        if (strcmp(name, "napi_create_function") == 0) return reinterpret_cast<void*>(&HookedCreateFunction);
+        if (strcmp(name, "napi_define_properties") == 0) return reinterpret_cast<void*>(&HookedDefineProperties);
+        if (strcmp(name, "napi_call_function") == 0) return reinterpret_cast<void*>(&HookedCallFunction);
+        if (strcmp(name, "napi_set_named_property") == 0) return reinterpret_cast<void*>(&HookedSetNamedProperty);
+        if (strcmp(name, "napi_create_string_utf8") == 0) return reinterpret_cast<void*>(&HookedCreateStringUtf8);
+        if (strcmp(name, "napi_coerce_to_string") == 0) return reinterpret_cast<void*>(&HookedCoerceToString);
+        if (strcmp(name, "napi_get_value_string_utf8") == 0) return reinterpret_cast<void*>(&HookedGetValueStringUtf8);
+    }
+    if (g_realDlsymForModules == nullptr) {
+        return nullptr;
+    }
+    return g_realDlsymForModules(handle, name);
+}
 
 }  // namespace
 
+struct GotHookBinding {
+    const char* symbol;
+    void* replacement;
+};
+static GotHookBinding g_gotHooks[] = {
+    { "napi_call_function", reinterpret_cast<void*>(&HookedCallFunction) },
+    { "napi_create_function", reinterpret_cast<void*>(&HookedCreateFunction) },
+    { "napi_define_properties", reinterpret_cast<void*>(&HookedDefineProperties) },
+    { "napi_set_named_property", reinterpret_cast<void*>(&HookedSetNamedProperty) },
+    { "napi_create_string_utf8", reinterpret_cast<void*>(&HookedCreateStringUtf8) },
+    { "napi_coerce_to_string", reinterpret_cast<void*>(&HookedCoerceToString) },
+    { "napi_get_value_string_utf8", reinterpret_cast<void*>(&HookedGetValueStringUtf8) },
+};
+static int g_gotPatchTotal = 0;
+static int PageProtForAddress(uintptr_t addr) {
+    FILE* f = ::fopen("/proc/self/maps", "r");
+    if (f == nullptr) {
+        return -1;
+    }
+    char line[512];
+    int prot = -1;
+    while (::fgets(line, sizeof(line), f) != nullptr) {
+        unsigned long start = 0;
+        unsigned long end = 0;
+        char perms[8] = {0};
+        if (::sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) {
+            continue;
+        }
+        if (addr >= start && addr < end) {
+            prot = 0;
+            if (perms[0] == 'r') prot |= PROT_READ;
+            if (perms[1] == 'w') prot |= PROT_WRITE;
+            if (perms[2] == 'x') prot |= PROT_EXEC;
+            break;
+        }
+    }
+    ::fclose(f);
+    return prot;
+}
+static void WritePtrSlot(uintptr_t slot, uintptr_t value) {
+    const uintptr_t page = slot & ~static_cast<uintptr_t>(4095);
+    const int origProt = PageProtForAddress(page);
+    if (origProt < 0 || (origProt & PROT_WRITE) == 0) {
+        ::mprotect(reinterpret_cast<void*>(page), 4096,
+                   (origProt < 0 ? PROT_READ : origProt) | PROT_WRITE);
+    }
+    *reinterpret_cast<uintptr_t*>(slot) = value;
+    if (origProt >= 0) {
+        ::mprotect(reinterpret_cast<void*>(page), 4096, origProt);
+    }
+}
+struct GotPatchCtx {
+    int patched;
+    const char* needle;
+};
+static int PatchGotCallback(struct dl_phdr_info* info, size_t, void* data) {
+    GotPatchCtx* ctx = static_cast<GotPatchCtx*>(data);
+    if (ctx->needle != nullptr &&
+        (info->dlpi_name == nullptr || strstr(info->dlpi_name, ctx->needle) == nullptr)) {
+        return 0;
+    }
+    uintptr_t dynAddr = 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+            dynAddr = static_cast<uintptr_t>(info->dlpi_addr) + info->dlpi_phdr[i].p_vaddr;
+            break;
+        }
+    }
+    if (dynAddr == 0) {
+        return 0;
+    }
+    const Elf64_Dyn* dyn = reinterpret_cast<const Elf64_Dyn*>(dynAddr);
+    uintptr_t jmprel = 0;
+    uintptr_t symtab = 0;
+    uintptr_t strtab = 0;
+    size_t pltrelsz = 0;
+    size_t syment = sizeof(Elf64_Sym);
+    for (int i = 0; i < 160; ++i) {
+        if (dyn[i].d_tag == DT_NULL) break;
+        if (dyn[i].d_tag == DT_JMPREL) jmprel = dyn[i].d_un.d_ptr;
+        else if (dyn[i].d_tag == DT_PLTRELSZ) pltrelsz = dyn[i].d_un.d_val;
+        else if (dyn[i].d_tag == DT_SYMTAB) symtab = dyn[i].d_un.d_ptr;
+        else if (dyn[i].d_tag == DT_STRTAB) strtab = dyn[i].d_un.d_ptr;
+        else if (dyn[i].d_tag == DT_SYMENT) syment = dyn[i].d_un.d_val;
+    }
+    if (jmprel == 0 || symtab == 0 || strtab == 0 || syment == 0 || pltrelsz == 0) {
+        return 0;
+    }
+    for (size_t off = 0; off + sizeof(Elf64_Rela) <= pltrelsz; off += sizeof(Elf64_Rela)) {
+        const Elf64_Rela* r = reinterpret_cast<const Elf64_Rela*>(jmprel + off);
+        if ((r->r_info & 0xffffffffu) != 7) continue;
+        const Elf64_Sym* s = reinterpret_cast<const Elf64_Sym*>(symtab + (r->r_info >> 32) * syment);
+        const char* name = reinterpret_cast<const char*>(strtab + s->st_name);
+        if (strcmp(name, "dlsym") == 0 && info->dlpi_name != nullptr &&
+            strstr(info->dlpi_name, ".node") != nullptr) {
+            const uintptr_t dslot = static_cast<uintptr_t>(info->dlpi_addr) + r->r_offset;
+            if (*reinterpret_cast<uintptr_t*>(dslot) != reinterpret_cast<uintptr_t>(&HookedModuleDlsym)) {
+                WritePtrSlot(dslot, reinterpret_cast<uintptr_t>(&HookedModuleDlsym));
+                LogLine("[got] patched dlsym in %s", info->dlpi_name);
+            }
+            continue;
+        }
+        for (const GotHookBinding& b : g_gotHooks) {
+            if (strcmp(name, b.symbol) != 0) continue;
+            const uintptr_t slot = static_cast<uintptr_t>(info->dlpi_addr) + r->r_offset;
+            if (*reinterpret_cast<uintptr_t*>(slot) == reinterpret_cast<uintptr_t>(b.replacement)) {
+                continue;
+            }
+            WritePtrSlot(slot, reinterpret_cast<uintptr_t>(b.replacement));
+            ctx->patched++;
+            g_gotPatchTotal++;
+            LogLine("[got] patched %s in %s", b.symbol,
+                    info->dlpi_name != nullptr ? info->dlpi_name : "?");
+        }
+    }
+    return 0;
+}
+static int PatchAllGotSlots() {
+    GotPatchCtx ctx{ 0, nullptr };
+    dl_iterate_phdr(PatchGotCallback, &ctx);
+    return ctx.patched;
+}
+static int PatchGotForModule(const char* needle) {
+    GotPatchCtx ctx{ 0, needle };
+    dl_iterate_phdr(PatchGotCallback, &ctx);
+    return ctx.patched;
+}
+static std::atomic<bool> g_gotHooksReady{false};
+typedef void* (*DlopenFn)(const char*, int);
+static DlopenFn g_realDlopen = nullptr;
+extern "C" void* dlopen(const char* filename, int flags) {
+    if (g_realDlopen == nullptr) {
+        g_realDlopen = reinterpret_cast<DlopenFn>(dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.34"));
+        if (g_realDlopen == nullptr) {
+            g_realDlopen = reinterpret_cast<DlopenFn>(dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.2.5"));
+        }
+        if (g_realDlopen == nullptr) {
+            g_realDlopen = reinterpret_cast<DlopenFn>(dlsym(RTLD_NEXT, "dlopen"));
+        }
+    }
+    if (g_realDlopen == nullptr) {
+        return nullptr;
+    }
+    void* handle = g_realDlopen(filename, flags);
+    if (handle != nullptr && filename != nullptr && strstr(filename, ".node") != nullptr &&
+        g_gotHooksReady.load()) {
+        int patched = PatchGotForModule(filename);
+        if (patched == 0) {
+            const char* base = strrchr(filename, '/');
+            base = base != nullptr ? base + 1 : filename;
+            patched = PatchGotForModule(base);
+        }
+        if (patched > 0) {
+            LogLine("[got] dlopen patched %d slots for %s", patched, filename);
+        }
+    }
+    return handle;
+}
+void* GotRepatchThread(void*) {
+    for (int i = 0; i < 240; ++i) {
+        ::usleep(250000);
+        const int patched = PatchAllGotSlots();
+        if (patched > 0) {
+            LogLine("[got] late patched %d slots (total=%d)", patched, g_gotPatchTotal);
+        }
+    }
+    return nullptr;
+}
 void InstallNapiHooksLocked() {
     if (!LoadNapiApi()) {
         LogLine("[napi-hook] LoadNapiApi failed");
@@ -3853,58 +4101,49 @@ void InstallNapiHooksLocked() {
     }
     LogLine("[napi-hook] napi api resolved; createFunction=%p",
             reinterpret_cast<void*>(g_api.createFunction));
-    if (g_api.callFunction != nullptr && g_origCallFunction == nullptr) {
-        void* cfTramp = nullptr;
-        if (nexuslab_inline::Install(reinterpret_cast<void*>(g_api.callFunction),
-                                     reinterpret_cast<void*>(&HookedCallFunction), &cfTramp)) {
-            g_origCallFunction = reinterpret_cast<CallFunctionFn>(cfTramp);
-            LogLine("[callfn] napi_call_function hooked; trampoline=%p", cfTramp);
-        } else {
-            LogLine("[callfn] inline hook on napi_call_function FAILED");
-        }
+    if (g_origCallFunction == nullptr && g_api.callFunction != nullptr) {
+        g_origCallFunction = g_api.callFunction;
     }
-
-    void* trampoline = nullptr;
-    void* target = reinterpret_cast<void*>(g_api.createFunction);
-    if (!nexuslab_inline::Install(target, reinterpret_cast<void*>(&HookedCreateFunction), &trampoline)) {
-        LogLine("[napi-hook] inline hook on napi_create_function FAILED");
-        return;
+    if (g_origCreateFunction == nullptr && g_api.createFunction != nullptr) {
+        g_origCreateFunction = g_api.createFunction;
     }
-    g_origCreateFunction = reinterpret_cast<CreateFunctionFn>(trampoline);
-    LogLine("[napi-hook] napi_create_function hooked; trampoline=%p", trampoline);
-
+    if (g_origDefineProperties == nullptr && g_api.defineProperties != nullptr) {
+        g_origDefineProperties = g_api.defineProperties;
+    }
+    if (g_origSetNamedProperty == nullptr && g_api.setNamedProperty != nullptr) {
+        g_origSetNamedProperty = g_api.setNamedProperty;
+    }
+    if (g_origCreateStringUtf8 == nullptr && g_api.createStringUtf8 != nullptr) {
+        g_origCreateStringUtf8 = g_api.createStringUtf8;
+    }
+    if (g_origCoerceToString == nullptr) {
+        g_origCoerceToString = g_api.coerceToString;
+    }
+    if (g_origGetValueStringUtf8 == nullptr) {
+        g_origGetValueStringUtf8 = g_api.getValueStringUtf8;
+    }
+    if (g_createStringLatin1 == nullptr) {
+        g_createStringLatin1 = reinterpret_cast<CreateStringLatin1Fn>(dlsym(RTLD_DEFAULT, "napi_create_string_latin1"));
+    }
+    if (g_getValueStringLatin1 == nullptr) {
+        g_getValueStringLatin1 = reinterpret_cast<GetValueStringLatin1Fn>(dlsym(RTLD_DEFAULT, "napi_get_value_string_latin1"));
+    }
+    if (g_realDlsymForModules == nullptr) {
+        g_realDlsymForModules = reinterpret_cast<void* (*)(void*, const char*)>(dlsym(RTLD_DEFAULT, "dlsym"));
+    }
+    const int patched = PatchAllGotSlots();
+    LogLine("[got] initial patched %d slots (total=%d)", patched, g_gotPatchTotal);
+    g_gotHooksReady.store(true);
     if (g_api.defineProperties != nullptr) {
-        void* propsTrampoline = nullptr;
+        void* defTramp = nullptr;
         if (nexuslab_inline::Install(reinterpret_cast<void*>(g_api.defineProperties),
-                                     reinterpret_cast<void*>(&HookedDefineProperties),
-                                     &propsTrampoline)) {
-            g_origDefineProperties = reinterpret_cast<DefinePropertiesFn>(propsTrampoline);
-            LogLine("[napi-hook] napi_define_properties hooked; trampoline=%p", propsTrampoline);
+                                     reinterpret_cast<void*>(&HookedDefineProperties), &defTramp)) {
+            g_origDefineProperties = reinterpret_cast<DefinePropertiesFn>(defTramp);
+            LogLine("[inline-fallback] napi_define_properties inline hooked; trampoline=%p", defTramp);
         } else {
-            LogLine("[napi-hook] inline hook on napi_define_properties FAILED");
+            LogLine("[inline-fallback] napi_define_properties inline FAILED");
         }
     }
-    if (g_api.setNamedProperty != nullptr && g_origSetNamedProperty == nullptr) {
-        void* snpTrampoline = nullptr;
-        if (nexuslab_inline::Install(reinterpret_cast<void*>(g_api.setNamedProperty),
-                                     reinterpret_cast<void*>(&HookedSetNamedProperty),
-                                     &snpTrampoline)) {
-            g_origSetNamedProperty = reinterpret_cast<SetNamedPropertyFn>(snpTrampoline);
-            LogLine("[napi-hook] napi_set_named_property hooked; trampoline=%p", snpTrampoline);
-        }
-    }
-    if (g_api.createStringUtf8 != nullptr && g_origCreateStringUtf8 == nullptr) {
-        void* strTrampoline = nullptr;
-        if (nexuslab_inline::Install(reinterpret_cast<void*>(g_api.createStringUtf8),
-                                     reinterpret_cast<void*>(&HookedCreateStringUtf8),
-                                     &strTrampoline)) {
-            g_origCreateStringUtf8 = reinterpret_cast<CreateStringUtf8Fn>(strTrampoline);
-            LogLine("[napi-hook] napi_create_string_utf8 hooked; trampoline=%p", strTrampoline);
-        } else {
-            LogLine("[napi-hook] inline hook on napi_create_string_utf8 FAILED");
-        }
-    }
-    TryInstallBufferConversionHook();
 }
 void ShutdownNapiHooks() {
     nexuslab_inline::RemoveAll();
@@ -3928,6 +4167,10 @@ void* DeferredInstallThread(void*) {
         ::usleep(static_cast<useconds_t>(delayUs));
     }
     InstallNapiHooksLocked();
+    pthread_t repatchThread;
+    if (::pthread_create(&repatchThread, nullptr, GotRepatchThread, nullptr) == 0) {
+        ::pthread_detach(repatchThread);
+    }
     const char* dir = ::getenv("NEXUSLAB_RUNTIME_DIR");
     if (dir == nullptr || *dir == 0) {
         dir = "/run/user/0/nexuslab";

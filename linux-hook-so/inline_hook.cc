@@ -32,7 +32,7 @@ bool MakeWritable(void* address, size_t length) {
     const uintptr_t start = reinterpret_cast<uintptr_t>(address) & ~(PageSize() - 1);
     const uintptr_t end = (reinterpret_cast<uintptr_t>(address) + length + PageSize() - 1) & ~(PageSize() - 1);
     return ::mprotect(reinterpret_cast<void*>(start), end - start,
-                      PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+                      PROT_READ | PROT_WRITE) == 0;
 }
 
 bool MakeExecutable(void* address, size_t length) {
@@ -170,10 +170,9 @@ bool UsesRipRelative(const unsigned char* code, size_t length) {
 }
 
 bool FlushInstructionCache(void* address, size_t length) {
-    void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(address) & ~static_cast<uintptr_t>(63));
-    void* end = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(address) + length);
-    return ::mprotect(start, reinterpret_cast<uintptr_t>(end) - reinterpret_cast<uintptr_t>(start),
-                      PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+    char* start = static_cast<char*>(address);
+    __builtin___clear_cache(start, start + length);
+    return true;
 }
 
 }  // namespace
@@ -282,6 +281,7 @@ void RemoveAll() {
         if (MakeWritable(patch.target, patch.savedLength)) {
             std::memcpy(patch.target, patch.saved, patch.savedLength);
             FlushInstructionCache(patch.target, patch.savedLength);
+            MakeExecutable(patch.target, patch.savedLength);
         }
         ::munmap(patch.trampoline, patch.trampolineSize);
     }
