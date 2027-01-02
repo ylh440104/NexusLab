@@ -636,6 +636,25 @@ static void TryForwardIncomingMessage(napi_env env, napi_value msgObj) {
                     GetPropStr(env, te, "content", content, sizeof(content));
                     std::vector<uint8_t> tb;
                     PbStr(tb, 1, content);
+                    const long long atType = GetPropInt(env, te, "atType");
+                    char atUidS[24];
+                    atUidS[0] = 0;
+                    GetPropStr(env, te, "atUid", atUidS, sizeof(atUidS));
+                    char atNtUidS[96];
+                    atNtUidS[0] = 0;
+                    GetPropStr(env, te, "atNtUid", atNtUidS, sizeof(atNtUidS));
+                    if (atType != 0 || atNtUidS[0] != 0) {
+                        std::vector<uint8_t> mr;
+                        PbUint(mr, 3, atType != 0 ? atType : 1);
+                        const uint64_t atUin = strtoull(atUidS, nullptr, 10);
+                        if (atUin != 0) {
+                            PbUint(mr, 4, atUin);
+                        }
+                        if (atNtUidS[0] != 0) {
+                            PbStr(mr, 9, atNtUidS);
+                        }
+                        PbBlob(tb, 12, mr.data(), mr.size());
+                    }
                     PbBlob(eb, 1, tb.data(), tb.size());
                 }
             } else if (et == 2) {
